@@ -317,10 +317,10 @@ def test_on_event_reports_each_step_in_order(ws):
     assert not declined_result.ok and "declined" in declined_result.output
 
 
-def test_first_user_message_lists_workspace_files(ws):
+def test_first_user_message_is_the_request_alone(ws):
     fake = FakeChat(reply("nothing to do"))
     run_agent(ws, "fake/model", "hello", 2, approve_all, fake)
-    assert "- calc.py" in fake.sent[0][1]["content"]
+    assert fake.sent[0][1] == {"role": "user", "content": "hello"}  # milestone 5a: no file list
 
 
 # ---------------------------------------------------------------- CLI (agent mode)

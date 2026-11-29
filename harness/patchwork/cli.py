@@ -14,6 +14,7 @@ from .edits import EDIT_MODES, StaleFileError, apply_proposal, propose_edit
 from .llm import ModelError, chat
 from .patching import PatchError, apply_patch, patch_files
 from .sandbox import TestRun
+from .tools import search_hit_count
 from .tracing import init_tracing
 from .whole_file import ReplyFormatError, build_messages, parse_reply
 from .workspace import Workspace, WorkspaceError
@@ -288,8 +289,20 @@ def _shorten(text: str, limit: int = 100) -> str:
 def _describe_args(name: str, args) -> str:
     """One short line for a tool call: the path for read_file, files and line counts for apply_diff."""
     if isinstance(args, dict):
-        if name == "read_file" and isinstance(args.get("path"), str):
-            return _shorten(args["path"], 60)
+        path = args.get("path") if isinstance(args.get("path"), str) and args["path"].strip() else None
+        if name == "read_file" and path:
+            return _shorten(path, 60)
+        if name == "list_files":
+            return _shorten(path or ".", 60)
+        if name == "read_lines" and path:
+            return f"{_shorten(path, 60)}:{args.get('start')}-{args.get('end')}"
+        if name == "search" and isinstance(args.get("pattern"), str):
+            described = repr(_shorten(args["pattern"], 50))
+            if args.get("regex") is True:
+                described += " (regex)"
+            if path and path != ".":
+                described += f" in {_shorten(path, 40)}"
+            return described
         if name == "apply_diff" and isinstance(args.get("diff"), str):
             diff = args["diff"]
             try:
@@ -309,6 +322,16 @@ def _describe_result(name: str, output: str) -> str:
     if name == "read_file":
         count = len(output.splitlines())
         return f"{count} line{'s' if count != 1 else ''}"
+    if name == "read_lines":
+        return _shorten(output.splitlines()[-1].strip("()"))  # e.g. "lines 10-20 of 155 in calc.py"
+    if name == "list_files":
+        if output.startswith("No files"):
+            return "0 files"
+        count = sum(1 for line in output.splitlines() if not line.startswith("("))
+        return f"{count} file{'s' if count != 1 else ''}"
+    if name == "search":
+        count = search_hit_count(output)
+        return f"{count} hit{'s' if count != 1 else ''}"
     return _shorten(output)
 
 

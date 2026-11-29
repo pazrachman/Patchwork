@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .workspace import IGNORED_NAMES, Workspace
+from .workspace import Workspace, is_ignored_name
 
 log = logging.getLogger(__name__)
 
@@ -29,9 +29,6 @@ DOCKER = "docker"  # the docker CLI; a module constant so tests can point it els
 PYTEST_ARGS = ["python", "-m", "pytest", "-q", "-rf", "-p", "no:cacheprovider"]
 BUILD_TIMEOUT = 600  # seconds; the first build pulls python:3.12-slim
 CHECK_TIMEOUT = 20
-
-# Not copied into the sandbox: secrets, VCS data and caches.
-SKIP_NAMES = IGNORED_NAMES | {".mypy_cache", ".ruff_cache", "node_modules", ".tox", ".nox"}
 
 MAX_OUTPUT_CHARS = 4000  # what the model and the CLI get; the full output goes to the log
 
@@ -189,7 +186,7 @@ def copy_workspace(ws: Workspace, dest: Path) -> None:
     """
 
     def ignore(folder: str, names: list[str]) -> set[str]:
-        return {n for n in names if n in SKIP_NAMES or n.startswith(".env") or n.endswith(".pyc")}
+        return {n for n in names if is_ignored_name(n)}  # secrets, VCS data, caches
 
     shutil.copytree(ws.root, dest, symlinks=True, ignore=ignore, dirs_exist_ok=True)
 

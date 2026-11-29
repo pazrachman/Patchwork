@@ -28,11 +28,19 @@ log = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """You are Patchwork, a coding agent working inside a single project folder (the workspace).
 
-You cannot see any file unless you read it with the read_file tool, and you can only change files \
-with the apply_diff tool, which takes a unified diff:
+You start with only the user's request: no file names and no file contents. Find your way with tools:
+- list_files shows the files under a folder (default: the whole workspace) with their line counts.
+- search finds a text (or, with regex=true, a regular expression) and returns 'path:line: text' hits.
+- read_file returns a whole file; read_lines returns a line range, each line prefixed with its \
+number and ': '. The prefix is not part of the file: never copy it into a diff.
+Start by exploring: list the files or search for names from the request, then read what you need. \
+For large files, search first and read only the relevant lines.
+
+You can only change files with the apply_diff tool, which takes a unified diff:
 - Paths are relative to the workspace root. Use '--- a/<path>' and '+++ b/<path>' headers.
-- Always read a file before editing it, and copy context lines exactly from what you read.
-- Keep each diff focused on the requested change.
+- Always read a file (read_file or read_lines) before editing it, and copy context lines exactly \
+from what you read.
+- Keep each diff focused on the requested change. One diff may change several files.
 - If a tool returns an error, read the message, fix the problem and try again.
 - After every successful apply_diff the harness runs the full test suite and adds the result to \
 the tool result. If tests fail, read the failure messages and fix the program in your next edit.
@@ -135,7 +143,7 @@ def run_agent(
 
     messages: list[dict] = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": _with_file_list(ws, request)},
+        {"role": "user", "content": request},  # the model finds files itself
     ]
     result = AgentResult(final_text="", calls=0, max_calls=max_calls, stop_reason=STOP_LIMIT)
     read_hashes: ReadHashes = {}  # what the model has seen, for read-before-edit and stale checks
@@ -229,9 +237,3 @@ def _verify(result: AgentResult, changed_tests: list[str]) -> None:
         status, text = UNVERIFIED, f"Unverified: {run.reason or run.status}"
     result.verification_status, result.verification = status, text
 
-
-def _with_file_list(ws: Workspace, request: str) -> str:
-    """The model can only read files it knows about, so tell it what is there."""
-    files = ws.source_files()
-    listing = "\n".join(f"- {f}" for f in files) if files else "(no Python files yet)"
-    return f"{request}\n\nPython files in the workspace:\n{listing}"

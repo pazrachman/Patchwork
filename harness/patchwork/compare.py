@@ -9,7 +9,7 @@ from pathlib import Path
 from .edits import EDIT_MODES, Proposal, StaleFileError, apply_proposal, propose_edit
 from .llm import chat
 from .patching import PatchError
-from .workspace import IGNORED_NAMES, Workspace, WorkspaceError
+from .workspace import Workspace, WorkspaceError, is_ignored_name
 
 log = logging.getLogger(__name__)
 
@@ -74,7 +74,7 @@ def run_comparison(
     for mode in ("whole", "diff"):
         assert mode in EDIT_MODES
         folder = out_root / mode
-        shutil.copytree(ws.root, folder, ignore=shutil.ignore_patterns(*IGNORED_NAMES))
+        shutil.copytree(ws.root, folder, ignore=lambda _dir, names: {n for n in names if is_ignored_name(n)})
         copy_ws = Workspace(folder)
 
         proposal = propose_edit(copy_ws, model, request, path, mode, max_attempts, chat_fn=chat_fn)
