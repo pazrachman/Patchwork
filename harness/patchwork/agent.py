@@ -9,7 +9,18 @@ from typing import Callable
 from .edits import Usage
 from .llm import ModelError, chat
 from .sandbox import TestRun
-from .tools import DEFAULT_TEST_TIMEOUT, TOOL_SCHEMAS, Approver, ReadHashes, execute_tool, is_success
+from .tools import (
+    DEFAULT_TEST_TIMEOUT,
+    PATCH_APPLIED,
+    TOOL_SCHEMAS,
+    Approver,
+    ReadHashes,
+    TestRunner,
+    changed_test_files,
+    execute_tool,
+    is_success,
+    test_file_hashes,
+)
 from .tracing import workflow
 from .workspace import Workspace
 
@@ -23,10 +34,20 @@ with the apply_diff tool, which takes a unified diff:
 - Always read a file before editing it, and copy context lines exactly from what you read.
 - Keep each diff focused on the requested change.
 - If a tool returns an error, read the message, fix the problem and try again.
-- Use run_tests to run the project's unit tests in a sandbox. After changing code, run the tests \
-and fix what your change broke.
+- After every successful apply_diff the harness runs the full test suite and adds the result to \
+the tool result. If tests fail, read the failure messages and fix the program in your next edit.
+- Test files (anything under tests/, test_*.py, *_test.py, conftest.py) are protected: they define \
+the correct behavior. Never try to change them; fix the program instead.
+- run_tests runs the tests without editing, e.g. to see the starting state.
 
 When the task is finished, reply with a short summary of what you changed and do not call any tool."""
+
+# Verification status at the end of a run
+VERIFIED = "verified"
+TESTS_FAILING = "tests failing"
+UNVERIFIED = "unverified"
+NO_EDITS = "no edits"
+FAILED = "failed"  # the test files changed during the run
 
 STOP_DONE = "done"
 STOP_LIMIT = "call limit reached"
@@ -50,6 +71,10 @@ class AgentResult:
     stop_reason: str  # "done", "call limit reached" or "model error: ..."
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
+    edits: int = 0  # successful apply_diff calls
+    verification_status: str = NO_EDITS  # verified / tests failing / unverified / no edits / failed
+    verification: str = "No edits"  # the line printed for the user, e.g. "Verified: 7 passed"
+    last_test_run: TestRun | None = None  # the last test run after the last edit
 
 
 @dataclass
@@ -98,6 +123,7 @@ def run_agent(
     chat_fn=chat,
     on_event: EventHandler | None = None,
     test_timeout: float = DEFAULT_TEST_TIMEOUT,
+    test_runner: TestRunner | None = None,
 ) -> AgentResult:
     """Run the model with tools until it answers without tool calls or max_calls model calls are made."""
     if max_calls < 1:
@@ -113,6 +139,7 @@ def run_agent(
     ]
     result = AgentResult(final_text="", calls=0, max_calls=max_calls, stop_reason=STOP_LIMIT)
     read_hashes: ReadHashes = {}  # what the model has seen, for read-before-edit and stale checks
+    tests_before = test_file_hashes(ws)  # protected test files must be identical at the end
     start = time.perf_counter()
     log.info("Agent run start: model=%s max_calls=%d workspace=%s request=%r", model, max_calls, ws.root, request)
 
@@ -148,13 +175,23 @@ def run_agent(
             call_id = call.get("id") or ""
             args = _parsed_args(arguments)
             emit(AgentEvent("tool_call", result.calls, name, args))
+            runs: list[TestRun] = []  # test runs made by this tool call
+
+            def on_test_run(run: TestRun, n=result.calls, tool_name=name) -> None:
+                runs.append(run)
+                emit(AgentEvent("test_run", n, tool_name, test_run=run))
+
             if last_call:
                 output = NOT_EXECUTED
             else:
                 output = execute_tool(
-                    ws, name, arguments, approve, read_hashes, test_timeout,
-                    lambda run, n=result.calls: emit(AgentEvent("test_run", n, "run_tests", test_run=run)),
+                    ws, name, arguments, approve, read_hashes, test_timeout, on_test_run, test_runner
                 )
+            if name == "apply_diff" and output.startswith(PATCH_APPLIED):
+                result.edits += 1
+                result.last_test_run = runs[-1] if runs else None  # a new edit resets verification
+            elif runs and result.edits:
+                result.last_test_run = runs[-1]  # run_tests after an edit also counts
             ok = output != NOT_EXECUTED and is_success(output)
             emit(AgentEvent("tool_result", result.calls, name, args, output, ok))
             short = _short(output)
@@ -163,6 +200,8 @@ def run_agent(
             messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
 
     result.usage.elapsed = time.perf_counter() - start
+    _verify(result, changed_test_files(tests_before, test_file_hashes(ws)))
+    log.info("Agent verification: %s", result.verification)
     u = result.usage
     log.info(
         "Agent run end: stop=%s calls=%d/%d tool_calls=%d in=%s out=%s reasoning=%s cost=%s time=%.1fs",
@@ -170,6 +209,25 @@ def run_agent(
         u.input_tokens, u.output_tokens, u.reasoning_tokens, u.cost, u.elapsed,
     )
     return result
+
+
+def _verify(result: AgentResult, changed_tests: list[str]) -> None:
+    """Set the verification status from the edits made and the last test run after the last edit."""
+    run = result.last_test_run
+    if changed_tests:
+        status, text = FAILED, f"Failed: test files changed during the run: {', '.join(changed_tests)}"
+    elif not result.edits:
+        status, text = NO_EDITS, "No edits"
+    elif run is None:
+        status, text = UNVERIFIED, "Unverified: no tests ran after the last edit"
+    elif run.status == "passed":
+        status, text = VERIFIED, f"Verified: {run.passed} passed"
+    elif run.status == "failed":
+        detail = f"{run.failed} failed" + (f", {run.errors} errors" if run.errors else "")
+        status, text = TESTS_FAILING, f"Tests failing: {detail}"
+    else:  # no tests, error (Docker missing, test command broken), timeout
+        status, text = UNVERIFIED, f"Unverified: {run.reason or run.status}"
+    result.verification_status, result.verification = status, text
 
 
 def _with_file_list(ws: Workspace, request: str) -> str:

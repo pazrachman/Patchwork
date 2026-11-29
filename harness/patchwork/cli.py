@@ -213,6 +213,7 @@ def _run_agent_request(
         return None
     if result.final_text:
         typer.echo(f"\n{result.final_text.strip()}")
+    typer.secho(result.verification, fg=VERIFICATION_COLORS.get(result.verification_status), bold=True)
     typer.secho(
         _format_agent_summary(result),
         fg=typer.colors.GREEN if result.stop_reason == "done" else typer.colors.YELLOW,
@@ -221,12 +222,22 @@ def _run_agent_request(
     return result
 
 
+VERIFICATION_COLORS = {
+    "verified": typer.colors.GREEN,
+    "tests failing": typer.colors.RED,
+    "failed": typer.colors.RED,
+    "unverified": typer.colors.YELLOW,
+    "no edits": None,
+}
+
+
 class EventPrinter:
     """Prints each agent step live."""
 
     def __init__(self, test_timeout: float = 60):
         self.test_timeout = test_timeout
         self.test_run_shown = False  # run_tests printed its full result; skip its ✓/✗ line
+        self.pending_test_run: TestRun | None = None  # automatic run after an edit: print after "✓ Patch applied"
 
     def __call__(self, event: AgentEvent) -> None:
         if event.kind == "model_call":
@@ -239,8 +250,11 @@ class EventPrinter:
                 described = _describe_args(event.name, event.args)
             typer.secho(f"→ {event.name} {described}".rstrip(), fg=typer.colors.CYAN)
         elif event.kind == "test_run" and event.test_run is not None:
-            print_test_run(event.test_run)
-            self.test_run_shown = True
+            if event.name == "apply_diff":
+                self.pending_test_run = event.test_run
+            else:
+                print_test_run(event.test_run)
+                self.test_run_shown = True
         elif event.kind == "tool_result":
             if event.name == "run_tests" and self.test_run_shown:
                 return
@@ -248,6 +262,10 @@ class EventPrinter:
                 typer.secho(f"  ✓ {_describe_result(event.name, event.output)}", fg=typer.colors.GREEN)
             else:
                 typer.secho(f"  ✗ {_shorten(event.output.removeprefix('Error: '), 300)}", fg=typer.colors.RED)
+            if self.pending_test_run is not None:
+                typer.secho("  Tests after this edit:", dim=True)
+                print_test_run(self.pending_test_run)
+                self.pending_test_run = None
 
 
 def print_test_run(run: TestRun) -> None:
@@ -286,6 +304,8 @@ def _describe_args(name: str, args) -> str:
 
 
 def _describe_result(name: str, output: str) -> str:
+    if name == "apply_diff":
+        return _shorten(output.splitlines()[0])  # the test summary is printed separately
     if name == "read_file":
         count = len(output.splitlines())
         return f"{count} line{'s' if count != 1 else ''}"

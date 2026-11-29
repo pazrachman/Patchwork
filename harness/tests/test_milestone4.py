@@ -9,7 +9,7 @@ import subprocess
 
 import pytest
 
-from patchwork import sandbox
+from patchwork import sandbox, tools
 from patchwork.agent import run_agent
 from patchwork.sandbox import TestFailure, TestRun
 from patchwork.tools import execute_tool, format_test_run
@@ -190,7 +190,7 @@ def failed_run():
 
 def test_run_tests_tool_reports_summary_failures_status_and_output(ws, monkeypatch):
     seen = []
-    monkeypatch.setattr(sandbox, "run_tests", lambda w, timeout: seen.append(timeout) or failed_run())
+    monkeypatch.setattr(tools, "default_test_runner", lambda w, timeout: seen.append(timeout) or failed_run())
     received = []
     output = execute_tool(ws, "run_tests", "{}", lambda d: True, None, 42, received.append)
 
@@ -202,7 +202,7 @@ def test_run_tests_tool_reports_summary_failures_status_and_output(ws, monkeypat
 
 
 def test_run_tests_tool_accepts_empty_arguments(ws, monkeypatch):
-    monkeypatch.setattr(sandbox, "run_tests", lambda w, timeout: failed_run())
+    monkeypatch.setattr(tools, "default_test_runner", lambda w, timeout: failed_run())
     assert execute_tool(ws, "run_tests", "", lambda d: True).startswith("Tests failed")
     assert execute_tool(ws, "run_tests", None, lambda d: True).startswith("Tests failed")
 
@@ -218,7 +218,7 @@ def test_agent_emits_test_run_event_and_passes_timeout(ws, monkeypatch):
     from test_milestone3 import FakeChat, reply, tool_call
 
     timeouts = []
-    monkeypatch.setattr(sandbox, "run_tests", lambda w, timeout: timeouts.append(timeout) or failed_run())
+    monkeypatch.setattr(tools, "default_test_runner", lambda w, timeout: timeouts.append(timeout) or failed_run())
     events = []
     fake = FakeChat(reply(tool_calls=[tool_call("t1", "run_tests")]), reply("1 test fails"))
     result = run_agent(ws, "fake/model", "run the tests", 3, lambda d: True, fake, events.append, test_timeout=17)
@@ -235,7 +235,7 @@ def test_cli_prints_command_counts_and_failures(ws, tmp_path, monkeypatch):
     from test_milestone3 import FakeChat, reply, run_cli, tool_call
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sandbox, "run_tests", lambda w, timeout: failed_run())
+    monkeypatch.setattr(tools, "default_test_runner", lambda w, timeout: failed_run())
     fake = FakeChat(reply(tool_calls=[tool_call("t1", "run_tests")]), reply("One test fails."))
     out = run_cli(monkeypatch, fake, ws, "run tests\nexit\n", "--test-timeout", "30")
 
