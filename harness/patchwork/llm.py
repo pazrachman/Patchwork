@@ -27,6 +27,7 @@ class ChatResult:
     cost: float | None  # USD, when OpenRouter reports it
     elapsed: float  # seconds, including retries
     attempts: int
+    reasoning_tokens: int | None = None
 
 
 def chat(messages: list[dict], model: str, timeout: float = 120.0, max_retries: int = 2) -> ChatResult:
@@ -88,6 +89,7 @@ def _parse_response(data: dict, model: str, start: float, attempts: int) -> Chat
         cost=usage.get("cost"),
         elapsed=time.perf_counter() - start,
         attempts=attempts,
+        reasoning_tokens=(usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
     )
 
 

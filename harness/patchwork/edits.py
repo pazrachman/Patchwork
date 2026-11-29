@@ -34,12 +34,14 @@ class Usage:
     output_tokens: int | None = 0
     cost: float | None = 0.0
     elapsed: float = 0.0
+    reasoning_tokens: int | None = 0
 
     def add(self, result: ChatResult) -> None:
         self.calls += 1
         self.input_tokens = _add(self.input_tokens, result.prompt_tokens)
         self.output_tokens = _add(self.output_tokens, result.completion_tokens)
         self.cost = _add(self.cost, result.cost)
+        self.reasoning_tokens = _add(self.reasoning_tokens, result.reasoning_tokens)
 
 
 def _add(total, value):

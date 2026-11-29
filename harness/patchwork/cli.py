@@ -132,7 +132,7 @@ def _create_file(ws: Workspace, model: str, request: str) -> str | None:
     typer.secho(f"Created {ws.relative(written)} ({len(content.splitlines())} lines)", fg=typer.colors.GREEN)
     typer.echo(
         f"  model calls: 1 | input tokens: {_show(result.prompt_tokens)} | output tokens: "
-        f"{_show(result.completion_tokens)} | time: {result.elapsed:.1f}s | cost: {_show(result.cost, '${:.5f}')}\n"
+        f"{_show(result.completion_tokens)} (reasoning: {_show(result.reasoning_tokens)}) | time: {result.elapsed:.1f}s | cost: {_show(result.cost, '${:.5f}')}\n"
     )
     return path
 
@@ -206,7 +206,7 @@ def compare(
 
     header = (
         f"{'mode':<6} {'edit':<8} {'applied with':<14} {'test':<8} {'calls':>5} "
-        f"{'out tokens':>10} {'time':>7} {'cost':>10}"
+        f"{'out tokens':>10} {'reasoning':>11} {'time':>7} {'cost':>10}"
     )
     typer.echo(header)
     typer.echo("-" * len(header))
@@ -215,7 +215,7 @@ def compare(
         how = row.edit_detail.removeprefix("applied with ") if row.edit == "applied" else "-"
         typer.echo(
             f"{row.mode:<6} {row.edit:<8} {how:<14} {row.test.status:<8} {u.calls:>5} {_show(u.output_tokens):>10} "
-            f"{u.elapsed:>6.1f}s {_show(u.cost, '${:.5f}'):>10}"
+            f"{_show(u.reasoning_tokens):>11} {u.elapsed:>6.1f}s {_show(u.cost, '${:.5f}'):>10}"
         )
     typer.echo()
     for row in rows:
@@ -250,7 +250,7 @@ def _show(value, fmt="{}"):
 def _format_usage(usage) -> str:
     return (
         f"  model calls: {usage.calls} | input tokens: {_show(usage.input_tokens)} | output tokens: "
-        f"{_show(usage.output_tokens)} | time: {usage.elapsed:.1f}s | cost: {_show(usage.cost, '${:.5f}')}"
+        f"{_show(usage.output_tokens)} (reasoning: {_show(usage.reasoning_tokens)}) | time: {usage.elapsed:.1f}s | cost: {_show(usage.cost, '${:.5f}')}"
     )
 
 
