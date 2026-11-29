@@ -61,6 +61,14 @@ _REQUIRED_ARGS = {"read_file": ("path",), "apply_diff": ("diff",)}
 
 Approver = Callable[[str], bool]
 
+DECLINED = "The user declined this change. No files were changed."
+
+
+def is_success(output: str) -> bool:
+    """True when a tool output reports success (not an error or a declined change)."""
+    return not output.startswith("Error") and output != DECLINED
+
+
 # Workspace-relative path -> sha256 of the content the model last saw (read or wrote).
 ReadHashes = dict[str, str]
 
@@ -146,7 +154,7 @@ def _apply_diff(ws: Workspace, diff: str, approve: Approver, read_hashes: ReadHa
         log.exception("Approval callback failed")
         return f"Error: approval failed ({exc}). No files were changed."
     if not accepted:
-        return "The user declined this change. No files were changed."
+        return DECLINED
 
     # The files may have changed while the user was deciding.
     if read_hashes is not None and (problem := _check_seen(ws, files, read_hashes)):

@@ -8,10 +8,11 @@ import typer
 from dotenv import find_dotenv, load_dotenv
 
 from . import __version__
+from .agent import AgentEvent, AgentResult, run_agent
 from .compare import run_comparison
 from .edits import EDIT_MODES, StaleFileError, apply_proposal, propose_edit
 from .llm import ModelError, chat
-from .patching import PatchError, apply_patch
+from .patching import PatchError, apply_patch, patch_files
 from .whole_file import ReplyFormatError, build_messages, parse_reply
 from .workspace import Workspace, WorkspaceError
 
@@ -34,6 +35,8 @@ BANNER = """
 +------------------------------------------+"""
 
 WorkspaceOpt = typer.Option(Path("demo"), "--workspace", "-w", help="Folder the model may read and change.")
+RUN_MODES = ("agent",) + EDIT_MODES
+
 ModelOpt = typer.Option(None, "--model", "-m", envvar="PATCHWORK_MODEL", help="OpenRouter model ID.")
 
 
@@ -74,23 +77,28 @@ def _open_workspace(workspace: Path) -> Workspace:
 def run(
     workspace: Path = WorkspaceOpt,
     model: str = ModelOpt,
-    edit_mode: str = typer.Option("diff", "--edit-mode", "-e", help="How the model edits an existing file: diff or whole."),
+    edit_mode: str = typer.Option(
+        "agent", "--edit-mode", "-e",
+        help="agent (the model reads and patches files with tools), diff or whole (single file).",
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Apply edits without asking (automatic edits)."),
-    max_attempts: int = typer.Option(2, "--max-attempts", help="Model calls allowed per edit, including retries."),
+    max_attempts: int = typer.Option(2, "--max-attempts", help="diff/whole: model calls allowed per edit, including retries."),
+    max_calls: int = typer.Option(8, "--max-calls", min=1, help="agent: model calls allowed per request."),
 ) -> None:
-    """Start an interactive session: type a request, Patchwork writes or edits the file."""
-    if edit_mode not in EDIT_MODES:
-        typer.secho(f"--edit-mode must be one of {EDIT_MODES}", fg=typer.colors.RED)
+    """Start an interactive session: type a request, Patchwork writes or edits the code."""
+    if edit_mode not in RUN_MODES:
+        typer.secho(f"--edit-mode must be one of {RUN_MODES}", fg=typer.colors.RED)
         raise typer.Exit(1)
     ws = _open_workspace(workspace)
     if not model:
         model = typer.prompt("OpenRouter model ID")
 
     typer.secho(BANNER, fg=typer.colors.CYAN)
-    typer.echo(f"Patchwork v{__version__} | model: {model} | edit mode: {edit_mode} | workspace: {ws.root}")
+    limit = f"max calls: {max_calls}" if edit_mode == "agent" else f"max attempts: {max_attempts}"
+    typer.echo(f"Patchwork v{__version__} | model: {model} | edit mode: {edit_mode} | {limit} | workspace: {ws.root}")
     typer.echo(f"Edits: {'automatic' if yes else 'ask before applying'} | log: {LOG_FILE}")
     typer.echo("Type a request, or 'exit' to quit.\n")
-    log.info("Session start: model=%s mode=%s workspace=%s", model, edit_mode, ws.root)
+    log.info("Session start: model=%s mode=%s max_calls=%d workspace=%s", model, edit_mode, max_calls, ws.root)
 
     current_path = _find_current_file(ws)
     if current_path:
@@ -107,7 +115,12 @@ def run(
         if not request:
             continue
         log.info("Request: %s", request)
-        if current_path is None:
+        if edit_mode == "agent":
+            if not ws.source_files():
+                current_path = _create_file(ws, model, request)
+            else:
+                _run_agent_request(ws, model, request, max_calls, yes)
+        elif current_path is None:
             current_path = _create_file(ws, model, request)
         else:
             _edit_file(ws, model, request, current_path, edit_mode, yes, max_attempts)
@@ -158,6 +171,90 @@ def _edit_file(ws, model, request, path, mode, yes, max_attempts) -> None:
         typer.secho(f"Not applied: {exc}. No files were changed.", fg=typer.colors.RED)
         return
     typer.secho(f"Updated {path} ({method})\n", fg=typer.colors.GREEN)
+
+
+def _run_agent_request(ws: Workspace, model: str, request: str, max_calls: int, yes: bool) -> AgentResult | None:
+    """Later requests in agent mode: the model reads and patches files with tools."""
+
+    def approve(diff: str) -> bool:
+        typer.echo()
+        print_diff(diff)
+        if yes:
+            return True
+        try:
+            accepted = typer.confirm("Apply this change?", default=True)
+        except typer.Abort:  # Ctrl-C / EOF at the prompt counts as "no"
+            typer.echo()
+            accepted = False
+        if not accepted:
+            log.info("User declined an agent edit")
+        return accepted
+
+    try:
+        result = run_agent(ws, model, request, max_calls, approve, chat_fn=chat, on_event=_print_event)
+    except KeyboardInterrupt:
+        log.warning("Agent run interrupted by the user")
+        typer.secho("\nInterrupted. Edits already applied stay applied.\n", fg=typer.colors.YELLOW)
+        return None
+    if result.final_text:
+        typer.echo(f"\n{result.final_text.strip()}")
+    typer.secho(
+        _format_agent_summary(result),
+        fg=typer.colors.GREEN if result.stop_reason == "done" else typer.colors.YELLOW,
+    )
+    typer.echo()
+    return result
+
+
+def _print_event(event: AgentEvent) -> None:
+    if event.kind == "model_call":
+        typer.secho(f"Thinking... (model call {event.call_number})", dim=True)
+    elif event.kind == "tool_call":
+        typer.secho(f"→ {event.name} {_describe_args(event.name, event.args)}".rstrip(), fg=typer.colors.CYAN)
+    elif event.kind == "tool_result":
+        if event.ok:
+            typer.secho(f"  ✓ {_describe_result(event.name, event.output)}", fg=typer.colors.GREEN)
+        else:
+            typer.secho(f"  ✗ {_shorten(event.output.removeprefix('Error: '), 300)}", fg=typer.colors.RED)
+
+
+def _shorten(text: str, limit: int = 100) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _describe_args(name: str, args) -> str:
+    """One short line for a tool call: the path for read_file, files and line counts for apply_diff."""
+    if isinstance(args, dict):
+        if name == "read_file" and isinstance(args.get("path"), str):
+            return _shorten(args["path"], 60)
+        if name == "apply_diff" and isinstance(args.get("diff"), str):
+            diff = args["diff"]
+            try:
+                files = ", ".join(patch_files(diff))
+            except PatchError:
+                files = "(no file headers)"
+            lines = diff.splitlines()
+            added = sum(1 for l in lines if l.startswith("+") and not l.startswith("+++"))
+            removed = sum(1 for l in lines if l.startswith("-") and not l.startswith("---"))
+            return f"{_shorten(files, 60)} (+{added} -{removed})"
+    return _shorten(str(args), 60)
+
+
+def _describe_result(name: str, output: str) -> str:
+    if name == "read_file":
+        count = len(output.splitlines())
+        return f"{count} line{'s' if count != 1 else ''}"
+    return _shorten(output)
+
+
+def _format_agent_summary(result: AgentResult) -> str:
+    u = result.usage
+    return (
+        f"Stopped: {result.stop_reason} | model calls: {result.calls}/{result.max_calls} | "
+        f"input tokens: {_show(u.input_tokens)} | output tokens: {_show(u.output_tokens)} "
+        f"(reasoning: {_show(u.reasoning_tokens)}) | time: {u.elapsed:.1f}s | cost: {_show(u.cost, '${:.5f}')}"
+    )
 
 
 # ---------------------------------------------------------------- apply

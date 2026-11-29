@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from patchwork.agent import NOT_EXECUTED, STOP_DONE, STOP_LIMIT, run_agent
+from patchwork.agent import NOT_EXECUTED, STOP_DONE, STOP_LIMIT, AgentEvent, run_agent
 from patchwork.llm import ChatResult, ModelError
 from patchwork.tools import TOOL_SCHEMAS, execute_tool
 from patchwork.workspace import Workspace
@@ -48,12 +48,14 @@ def reply(content=None, tool_calls=None):
 class FakeChat:
     """Answers with the given replies in order and records what it was sent."""
 
-    def __init__(self, *replies):
+    def __init__(self, *replies, expect_tools=True):
+        self.expect_tools = expect_tools
         self.replies = list(replies)
         self.sent = []  # snapshot of messages for each call
 
     def __call__(self, messages, model, tools=None):
-        assert tools == TOOL_SCHEMAS
+        if self.expect_tools:
+            assert tools == TOOL_SCHEMAS
         self.sent.append([dict(m) for m in messages])
         if not self.replies:
             raise AssertionError("model called more times than expected")
@@ -290,3 +292,112 @@ def test_agent_refuses_edit_before_read(ws):
     assert results[2].startswith("Patch applied")
     assert results[3].startswith("Patch applied")
     assert "(a + b) * 3" in ws.read("calc.py")
+
+
+def test_on_event_reports_each_step_in_order(ws):
+    events = []
+    fake = FakeChat(
+        reply(tool_calls=[tool_call("c1", "read_file", path="calc.py")]),
+        reply(tool_calls=[tool_call("c2", "apply_diff", diff=GOOD_DIFF)]),
+        reply("done"),
+    )
+    run_agent(ws, "fake/model", "edit", 5, lambda d: False, fake, on_event=events.append)
+
+    assert [(e.kind, e.call_number, e.name) for e in events] == [
+        ("model_call", 1, ""),
+        ("tool_call", 1, "read_file"),
+        ("tool_result", 1, "read_file"),
+        ("model_call", 2, ""),
+        ("tool_call", 2, "apply_diff"),
+        ("tool_result", 2, "apply_diff"),
+        ("model_call", 3, ""),
+    ]
+    read_result, declined_result = events[2], events[5]
+    assert read_result.ok and read_result.output == ORIGINAL
+    assert not declined_result.ok and "declined" in declined_result.output
+
+
+def test_first_user_message_lists_workspace_files(ws):
+    fake = FakeChat(reply("nothing to do"))
+    run_agent(ws, "fake/model", "hello", 2, approve_all, fake)
+    assert "- calc.py" in fake.sent[0][1]["content"]
+
+
+# ---------------------------------------------------------------- CLI (agent mode)
+
+from typer.testing import CliRunner  # noqa: E402
+
+from patchwork import cli  # noqa: E402
+
+
+@pytest.fixture
+def cli_env(tmp_path, monkeypatch, ws):
+    monkeypatch.chdir(tmp_path)  # .patchwork/ log folder goes here
+    return ws
+
+
+def run_cli(monkeypatch, fake, ws, stdin, *extra):
+    monkeypatch.setattr(cli, "chat", fake)
+    result = CliRunner().invoke(
+        cli.app, ["run", "-w", str(ws.root), "-m", "fake/model", *extra], input=stdin
+    )
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.output
+    return result.output
+
+
+def agent_replies():
+    return [
+        reply(tool_calls=[tool_call("c1", "read_file", path="calc.py")]),
+        reply(tool_calls=[tool_call("c2", "apply_diff", diff=GOOD_DIFF)]),
+        reply("Doubled the total."),
+    ]
+
+
+def test_cli_agent_mode_is_default_and_applies_after_confirm(cli_env, monkeypatch):
+    out = run_cli(monkeypatch, FakeChat(*agent_replies()), cli_env, "double it\ny\nexit\n")
+
+    assert "edit mode: agent | max calls: 8" in out
+    assert "→ read_file calc.py" in out
+    assert "✓ 5 lines" in out
+    assert "→ apply_diff calc.py (+1 -1)" in out
+    assert "+    return (a + b) * 2" in out  # the diff was shown before asking
+    assert "Apply this change?" in out
+    assert "Doubled the total." in out
+    assert "Stopped: done | model calls: 3/8 | input tokens: 150 | output tokens: 30" in out
+    assert "(a + b) * 2" in cli_env.read("calc.py")
+
+
+def test_cli_agent_decline_leaves_file_unchanged(cli_env, monkeypatch):
+    out = run_cli(monkeypatch, FakeChat(*agent_replies()), cli_env, "double it\nn\nexit\n", "--max-calls", "5")
+    assert "max calls: 5" in out
+    assert "✗ The user declined this change." in out
+    assert "model calls: 3/5" in out
+    assert cli_env.read("calc.py") == ORIGINAL
+
+
+def test_cli_yes_skips_prompt_and_reports_call_limit(cli_env, monkeypatch):
+    fake = FakeChat(*agent_replies()[:2])
+    out = run_cli(monkeypatch, fake, cli_env, "double it\nexit\n", "--yes", "--max-calls", "2")
+    assert "Apply this change?" not in out
+    assert "✗ not executed: call limit reached" in out
+    assert "Stopped: call limit reached | model calls: 2/2" in out
+    assert cli_env.read("calc.py") == ORIGINAL
+
+
+def test_cli_unavailable_usage_is_shown(cli_env, monkeypatch):
+    no_cost = reply("ok")
+    no_cost.cost = None
+    no_cost.reasoning_tokens = None
+    out = run_cli(monkeypatch, FakeChat(no_cost), cli_env, "anything\nexit\n")
+    assert "(reasoning: unavailable)" in out and "cost: unavailable" in out
+
+
+def test_cli_empty_workspace_creates_file_in_whole_mode(tmp_path, monkeypatch):
+    root = tmp_path / "empty"
+    root.mkdir()
+    monkeypatch.chdir(tmp_path)
+    created = ChatResult("FILE: hello.py\n```python\nprint('hi')\n```", "fake/model", 5, 5, 0.0, 0.1, 1)
+    fake = FakeChat(created, expect_tools=False)
+    out = run_cli(monkeypatch, fake, Workspace(root), "make hello\nexit\n")
+    assert "Created hello.py" in out
+    assert (root / "hello.py").read_text() == "print('hi')\n"
