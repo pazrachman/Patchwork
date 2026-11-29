@@ -79,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--discount",
+        "--discount",  
         type=parse_percentage,
         default=0.0,
         metavar="PERCENT",
