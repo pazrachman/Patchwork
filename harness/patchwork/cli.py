@@ -13,6 +13,7 @@ from .compare import run_comparison
 from .edits import EDIT_MODES, StaleFileError, apply_proposal, propose_edit
 from .llm import ModelError, chat
 from .patching import PatchError, apply_patch, patch_files
+from .tracing import init_tracing
 from .whole_file import ReplyFormatError, build_messages, parse_reply
 from .workspace import Workspace, WorkspaceError
 
@@ -60,6 +61,7 @@ def setup_logging(verbose: bool) -> None:
 def main(verbose: bool = typer.Option(False, "--verbose", "-v", help="Also print log messages to the terminal.")) -> None:
     """Patchwork - your own coding harness. Logs go to .patchwork/patchwork.log."""
     setup_logging(verbose)
+    init_tracing()
 
 
 def _open_workspace(workspace: Path) -> Workspace:

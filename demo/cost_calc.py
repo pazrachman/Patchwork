@@ -7,15 +7,19 @@ tokens and the corresponding prices in USD per one million tokens.
 Usage:
     python cost_calc.py INPUT_TOKENS OUTPUT_TOKENS INPUT_PRICE OUTPUT_PRICE
                         [--requests N] [--discount PERCENT]
+    python cost_calc.py --version
 
 Example:
     python cost_calc.py 1500 500 3.00 15.00
     python cost_calc.py 1500 500 3.00 15.00 --requests 10
     python cost_calc.py 1500 500 3.00 15.00 --discount 12.5
+    python cost_calc.py --version
 """
 
 import argparse
 import sys
+
+__version__ = "1.0"
 
 TOKENS_PER_UNIT = 1_000_000.0
 
@@ -121,6 +125,12 @@ def build_parser() -> argparse.ArgumentParser:
             "percentage discount to apply to the total cost; must be between "
             "0 and 100 (default: 0)"
         ),
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"cost_calc {__version__}",
+        help="print the version number and exit",
     )
     return parser
 

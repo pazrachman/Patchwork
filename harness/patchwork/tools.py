@@ -10,6 +10,7 @@ from typing import Callable
 from . import patching
 from .edits import file_hash
 from .patching import PatchError
+from .tracing import tool
 from .workspace import Workspace, WorkspaceError
 
 log = logging.getLogger(__name__)
@@ -175,6 +176,7 @@ def _apply_diff(ws: Workspace, diff: str, approve: Approver, read_hashes: ReadHa
     return f"Patch applied to {', '.join(files)} (via {method})."
 
 
+@tool(name="tool_call")
 def execute_tool(
     ws: Workspace,
     name: str,

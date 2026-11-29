@@ -9,6 +9,7 @@ from typing import Callable
 from .edits import Usage
 from .llm import ModelError, chat
 from .tools import TOOL_SCHEMAS, Approver, ReadHashes, execute_tool, is_success
+from .tracing import workflow
 from .workspace import Workspace
 
 log = logging.getLogger(__name__)
@@ -82,6 +83,7 @@ def _parsed_args(arguments) -> dict | str:
     return value if isinstance(value, dict) else str(arguments)
 
 
+@workflow(name="agent_run")
 def run_agent(
     ws: Workspace,
     model: str,

@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from .tracing import task
+
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 
@@ -32,6 +34,7 @@ class ChatResult:
     message: dict = field(default_factory=dict)  # raw assistant message, ready to append to history
 
 
+@task(name="model_call")  # the API key is read from the environment, never passed in
 def chat(
     messages: list[dict],
     model: str,
