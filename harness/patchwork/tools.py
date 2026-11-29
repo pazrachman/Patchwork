@@ -1,5 +1,5 @@
-"""Tools the model can call natively: list_files, search, read_file, read_lines, apply_diff and
-run_tests.
+"""Tools the model can call natively: list_files, search, semantic_search, read_file, read_lines,
+apply_diff and run_tests.
 
 execute_tool never raises. Every problem becomes an error string the model can read and act on.
 """
@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
-from . import patching, sandbox
+from . import patching, sandbox, semantic
 from .edits import file_hash
 from .patching import PatchError
 from .sandbox import TestRun
@@ -28,6 +28,7 @@ MAX_READ_LINES = 2000  # lines returned by one read_lines call
 MAX_LIST_FILES = 500  # files listed by one list_files call
 MAX_SEARCH_HITS = 50
 MAX_HIT_CHARS = 200  # a matching line is cut to this many characters
+SEMANTIC_RESULTS = 5  # chunks returned by one semantic_search call
 RG_COMMAND = "rg"  # ripgrep; a module constant so tests can point it elsewhere
 RG_TIMEOUT = 30
 
@@ -75,6 +76,26 @@ TOOL_SCHEMAS: list[dict] = [
                     },
                 },
                 "required": ["pattern"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "semantic_search",
+            "description": (
+                "Find Python code by meaning rather than exact text, e.g. 'where is the discount applied'. "
+                f"Returns the {SEMANTIC_RESULTS} most similar functions, methods, classes or module-level "
+                "blocks as 'path:start-end name (score)' lines, best first; scores are cosine similarity "
+                "(higher is closer). Then read the ranges you need with read_lines."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "What you are looking for, in plain words."}
+                },
+                "required": ["query"],
                 "additionalProperties": False,
             },
         },
@@ -157,6 +178,7 @@ TOOL_SCHEMAS: list[dict] = [
 _REQUIRED_ARGS = {
     "list_files": (),
     "search": ("pattern",),
+    "semantic_search": ("query",),
     "read_file": ("path",),
     "read_lines": ("path",),
     "apply_diff": ("diff",),
@@ -430,6 +452,17 @@ def _cut(text: str) -> str:
     return text if len(text) <= MAX_HIT_CHARS else text[:MAX_HIT_CHARS] + "..."
 
 
+def _semantic_search(ws: Workspace, query: str) -> str:
+    try:
+        results = semantic.get_index(ws).search(query, k=SEMANTIC_RESULTS)
+    except Exception as exc:  # e.g. the model could not be downloaded or loaded
+        log.exception("semantic_search failed")
+        return f"Error: semantic search is unavailable ({exc}). Use search instead."
+    if not results:
+        return "No Python code found in the workspace."
+    return "\n".join(r.line() for r in results)
+
+
 def search_hit_count(output: str) -> int:
     """The number of matches a search result reports (for display)."""
     if output.startswith(("No matches", "Error")):
@@ -615,6 +648,8 @@ def execute_tool(
             return _list_files(ws, args["path"])
         if name == "search":
             return _search(ws, args["pattern"], args["path"], args["regex"])
+        if name == "semantic_search":
+            return _semantic_search(ws, args["query"])
         if name == "read_file":
             return _read_file(ws, args["path"], read_hashes)
         if name == "read_lines":

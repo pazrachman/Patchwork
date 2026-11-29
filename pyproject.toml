@@ -12,6 +12,7 @@ dependencies = [
     "httpx>=0.27",
     "python-dotenv>=1.0",
     "respan-tracing>=2.25",
+    "fastembed>=0.9",
 ]
 
 [project.optional-dependencies]

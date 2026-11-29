@@ -31,6 +31,8 @@ SYSTEM_PROMPT = """You are Patchwork, a coding agent working inside a single pro
 You start with only the user's request: no file names and no file contents. Find your way with tools:
 - list_files shows the files under a folder (default: the whole workspace) with their line counts.
 - search finds a text (or, with regex=true, a regular expression) and returns 'path:line: text' hits.
+- semantic_search finds Python code by meaning (e.g. 'where are discounts applied') and returns \
+'path:start-end name (score)' lines; follow up with read_lines.
 - read_file returns a whole file; read_lines returns a line range, each line prefixed with its \
 number and ': '. The prefix is not part of the file: never copy it into a diff.
 Start by exploring: list the files or search for names from the request, then read what you need. \

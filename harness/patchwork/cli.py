@@ -2,6 +2,7 @@
 
 import logging
 import sys
+import time
 from pathlib import Path
 
 import typer
@@ -14,6 +15,7 @@ from .edits import EDIT_MODES, StaleFileError, apply_proposal, propose_edit
 from .llm import ModelError, chat
 from .patching import PatchError, apply_patch, patch_files
 from .sandbox import TestRun
+from .semantic import get_index
 from .tools import search_hit_count
 from .tracing import init_tracing
 from .whole_file import ReplyFormatError, build_messages, parse_reply
@@ -303,6 +305,8 @@ def _describe_args(name: str, args) -> str:
             if path and path != ".":
                 described += f" in {_shorten(path, 40)}"
             return described
+        if name == "semantic_search" and isinstance(args.get("query"), str):
+            return repr(_shorten(args["query"], 60))
         if name == "apply_diff" and isinstance(args.get("diff"), str):
             diff = args["diff"]
             try:
@@ -329,6 +333,9 @@ def _describe_result(name: str, output: str) -> str:
             return "0 files"
         count = sum(1 for line in output.splitlines() if not line.startswith("("))
         return f"{count} file{'s' if count != 1 else ''}"
+    if name == "semantic_search":
+        count = 0 if output.startswith("No Python") else len(output.splitlines())
+        return f"{count} result{'s' if count != 1 else ''}"
     if name == "search":
         count = search_hit_count(output)
         return f"{count} hit{'s' if count != 1 else ''}"
@@ -363,6 +370,45 @@ def apply_cmd(
         typer.secho(f"Rejected: {exc}. No files were changed.", fg=typer.colors.RED)
         raise typer.Exit(1)
     typer.secho(f"Applied ({method})", fg=typer.colors.GREEN)
+
+
+# ---------------------------------------------------------------- semantic
+
+
+@app.command()
+def semantic(
+    query: str = typer.Argument(..., help="What to look for, in plain words."),
+    workspace: Path = WorkspaceOpt,
+    k: int = typer.Option(5, "--top", "-k", min=1, help="Number of results."),
+) -> None:
+    """Find Python code by meaning with a local embedding model (index kept in .patchwork/index)."""
+    ws = _open_workspace(workspace)
+    index = get_index(ws)
+    start = time.perf_counter()
+    try:
+        results = index.search(query, k=k)
+    except Exception as exc:
+        log.exception("Semantic search failed")
+        typer.secho(f"Semantic search failed: {exc}", fg=typer.colors.RED)
+        raise typer.Exit(1)
+    total = time.perf_counter() - start
+    stats = index.last_refresh
+    indexing = stats.elapsed if stats and stats.updated else 0.0  # an up-to-date check counts as lookup
+
+    if not results:
+        typer.echo("No Python code found in the workspace.")
+    for r in results:
+        typer.echo(f"{r.path}:{r.start}-{r.end}  {typer.style(r.name, bold=True)}  ({r.score:.2f})")
+    typer.echo()
+    if stats and stats.updated:
+        what = "built" if stats.rebuilt else (
+            f"{len(stats.added)} added, {len(stats.changed)} changed, {len(stats.removed)} removed"
+        )
+        typer.secho(
+            f"Indexing: {indexing:.2f}s ({what}; {stats.chunks_embedded} chunks embedded, "
+            f"{stats.total_chunks} in total)", dim=True,
+        )
+    typer.secho(f"Lookup: {total - indexing:.2f}s", dim=True)
 
 
 # ---------------------------------------------------------------- compare
