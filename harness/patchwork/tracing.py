@@ -50,7 +50,10 @@ def init_tracing() -> bool:
     if current is not None and not current.is_enabled:
         RespanTracer.reset_instance()  # drop the disabled default so the real tracer can start
     try:
-        _telemetry = RespanTelemetry(app_name="patchwork", api_key=api_key, is_auto_instrument=False)
+        _telemetry = RespanTelemetry(
+            app_name="patchwork", api_key=api_key, is_auto_instrument=False,
+            log_level="WARNING",  # keep Respan's startup messages out of the terminal
+        )
     except Exception:  # tracing must never stop Patchwork from running
         log.exception("Could not start Respan tracing; continuing without it")
         RespanTracer.reset_instance()

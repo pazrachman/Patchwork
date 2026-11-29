@@ -13,6 +13,7 @@ from .compare import run_comparison
 from .edits import EDIT_MODES, StaleFileError, apply_proposal, propose_edit
 from .llm import ModelError, chat
 from .patching import PatchError, apply_patch, patch_files
+from .sandbox import TestRun
 from .tracing import init_tracing
 from .whole_file import ReplyFormatError, build_messages, parse_reply
 from .workspace import Workspace, WorkspaceError
@@ -86,6 +87,7 @@ def run(
     yes: bool = typer.Option(False, "--yes", "-y", help="Apply edits without asking (automatic edits)."),
     max_attempts: int = typer.Option(2, "--max-attempts", help="diff/whole: model calls allowed per edit, including retries."),
     max_calls: int = typer.Option(8, "--max-calls", min=1, help="agent: model calls allowed per request."),
+    test_timeout: float = typer.Option(60, "--test-timeout", min=1, help="agent: seconds a sandboxed test run may take."),
 ) -> None:
     """Start an interactive session: type a request, Patchwork writes or edits the code."""
     if edit_mode not in RUN_MODES:
@@ -96,11 +98,17 @@ def run(
         model = typer.prompt("OpenRouter model ID")
 
     typer.secho(BANNER, fg=typer.colors.CYAN)
-    limit = f"max calls: {max_calls}" if edit_mode == "agent" else f"max attempts: {max_attempts}"
+    if edit_mode == "agent":
+        limit = f"max calls: {max_calls} | test timeout: {test_timeout:g}s"
+    else:
+        limit = f"max attempts: {max_attempts}"
     typer.echo(f"Patchwork v{__version__} | model: {model} | edit mode: {edit_mode} | {limit} | workspace: {ws.root}")
     typer.echo(f"Edits: {'automatic' if yes else 'ask before applying'} | log: {LOG_FILE}")
     typer.echo("Type a request, or 'exit' to quit.\n")
-    log.info("Session start: model=%s mode=%s max_calls=%d workspace=%s", model, edit_mode, max_calls, ws.root)
+    log.info(
+        "Session start: model=%s mode=%s max_calls=%d test_timeout=%gs workspace=%s",
+        model, edit_mode, max_calls, test_timeout, ws.root,
+    )
 
     current_path = _find_current_file(ws)
     if current_path:
@@ -121,7 +129,7 @@ def run(
             if not ws.source_files():
                 current_path = _create_file(ws, model, request)
             else:
-                _run_agent_request(ws, model, request, max_calls, yes)
+                _run_agent_request(ws, model, request, max_calls, yes, test_timeout)
         elif current_path is None:
             current_path = _create_file(ws, model, request)
         else:
@@ -175,7 +183,9 @@ def _edit_file(ws, model, request, path, mode, yes, max_attempts) -> None:
     typer.secho(f"Updated {path} ({method})\n", fg=typer.colors.GREEN)
 
 
-def _run_agent_request(ws: Workspace, model: str, request: str, max_calls: int, yes: bool) -> AgentResult | None:
+def _run_agent_request(
+    ws: Workspace, model: str, request: str, max_calls: int, yes: bool, test_timeout: float = 60
+) -> AgentResult | None:
     """Later requests in agent mode: the model reads and patches files with tools."""
 
     def approve(diff: str) -> bool:
@@ -193,7 +203,10 @@ def _run_agent_request(ws: Workspace, model: str, request: str, max_calls: int, 
         return accepted
 
     try:
-        result = run_agent(ws, model, request, max_calls, approve, chat_fn=chat, on_event=_print_event)
+        result = run_agent(
+            ws, model, request, max_calls, approve,
+            chat_fn=chat, on_event=EventPrinter(test_timeout), test_timeout=test_timeout,
+        )
     except KeyboardInterrupt:
         log.warning("Agent run interrupted by the user")
         typer.secho("\nInterrupted. Edits already applied stay applied.\n", fg=typer.colors.YELLOW)
@@ -208,16 +221,45 @@ def _run_agent_request(ws: Workspace, model: str, request: str, max_calls: int, 
     return result
 
 
-def _print_event(event: AgentEvent) -> None:
-    if event.kind == "model_call":
-        typer.secho(f"Thinking... (model call {event.call_number})", dim=True)
-    elif event.kind == "tool_call":
-        typer.secho(f"→ {event.name} {_describe_args(event.name, event.args)}".rstrip(), fg=typer.colors.CYAN)
-    elif event.kind == "tool_result":
-        if event.ok:
-            typer.secho(f"  ✓ {_describe_result(event.name, event.output)}", fg=typer.colors.GREEN)
-        else:
-            typer.secho(f"  ✗ {_shorten(event.output.removeprefix('Error: '), 300)}", fg=typer.colors.RED)
+class EventPrinter:
+    """Prints each agent step live."""
+
+    def __init__(self, test_timeout: float = 60):
+        self.test_timeout = test_timeout
+        self.test_run_shown = False  # run_tests printed its full result; skip its ✓/✗ line
+
+    def __call__(self, event: AgentEvent) -> None:
+        if event.kind == "model_call":
+            typer.secho(f"Thinking... (model call {event.call_number})", dim=True)
+        elif event.kind == "tool_call":
+            self.test_run_shown = False
+            if event.name == "run_tests":
+                described = f"(sandbox, timeout {self.test_timeout:g}s)"
+            else:
+                described = _describe_args(event.name, event.args)
+            typer.secho(f"→ {event.name} {described}".rstrip(), fg=typer.colors.CYAN)
+        elif event.kind == "test_run" and event.test_run is not None:
+            print_test_run(event.test_run)
+            self.test_run_shown = True
+        elif event.kind == "tool_result":
+            if event.name == "run_tests" and self.test_run_shown:
+                return
+            if event.ok:
+                typer.secho(f"  ✓ {_describe_result(event.name, event.output)}", fg=typer.colors.GREEN)
+            else:
+                typer.secho(f"  ✗ {_shorten(event.output.removeprefix('Error: '), 300)}", fg=typer.colors.RED)
+
+
+def print_test_run(run: TestRun) -> None:
+    """The command, 'N passed, M failed', then each failing test and its message."""
+    if run.command:
+        typer.secho(f"  $ {run.command}", dim=True)
+    colors = {"passed": typer.colors.GREEN, "failed": typer.colors.RED}
+    status = "" if run.status in ("passed", "failed") else f" ({run.status}: {run.reason})"
+    typer.secho(f"  {run.summary}{status} [{run.elapsed:.1f}s]", fg=colors.get(run.status, typer.colors.YELLOW))
+    for failure in run.failures:
+        message = f": {_shorten(failure.message, 200)}" if failure.message else ""
+        typer.secho(f"    ✗ {failure.name}{message}", fg=typer.colors.RED)
 
 
 def _shorten(text: str, limit: int = 100) -> str:

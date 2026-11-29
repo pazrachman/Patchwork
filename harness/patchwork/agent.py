@@ -8,7 +8,8 @@ from typing import Callable
 
 from .edits import Usage
 from .llm import ModelError, chat
-from .tools import TOOL_SCHEMAS, Approver, ReadHashes, execute_tool, is_success
+from .sandbox import TestRun
+from .tools import DEFAULT_TEST_TIMEOUT, TOOL_SCHEMAS, Approver, ReadHashes, execute_tool, is_success
 from .tracing import workflow
 from .workspace import Workspace
 
@@ -22,6 +23,8 @@ with the apply_diff tool, which takes a unified diff:
 - Always read a file before editing it, and copy context lines exactly from what you read.
 - Keep each diff focused on the requested change.
 - If a tool returns an error, read the message, fix the problem and try again.
+- Use run_tests to run the project's unit tests in a sandbox. After changing code, run the tests \
+and fix what your change broke.
 
 When the task is finished, reply with a short summary of what you changed and do not call any tool."""
 
@@ -54,7 +57,8 @@ class AgentEvent:
     """A step of the run, for live display.
 
     kind is "model_call" (before each model call), "tool_call" (before a tool runs, so it
-    shows before any approval prompt) or "tool_result" (after it ran or was skipped).
+    shows before any approval prompt), "test_run" (run_tests finished; see test_run) or
+    "tool_result" (after it ran or was skipped).
     """
 
     kind: str
@@ -63,6 +67,7 @@ class AgentEvent:
     args: dict | str = ""
     output: str = ""  # full tool output (tool_result only)
     ok: bool = True  # tool_result only: False for errors, declined or skipped calls
+    test_run: TestRun | None = None  # test_run only
 
 
 EventHandler = Callable[[AgentEvent], None]
@@ -92,6 +97,7 @@ def run_agent(
     approve: Approver,
     chat_fn=chat,
     on_event: EventHandler | None = None,
+    test_timeout: float = DEFAULT_TEST_TIMEOUT,
 ) -> AgentResult:
     """Run the model with tools until it answers without tool calls or max_calls model calls are made."""
     if max_calls < 1:
@@ -145,7 +151,10 @@ def run_agent(
             if last_call:
                 output = NOT_EXECUTED
             else:
-                output = execute_tool(ws, name, arguments, approve, read_hashes)
+                output = execute_tool(
+                    ws, name, arguments, approve, read_hashes, test_timeout,
+                    lambda run, n=result.calls: emit(AgentEvent("test_run", n, "run_tests", test_run=run)),
+                )
             ok = output != NOT_EXECUTED and is_success(output)
             emit(AgentEvent("tool_result", result.calls, name, args, output, ok))
             short = _short(output)

@@ -23,5 +23,8 @@ patchwork = "patchwork.cli:app"
 [tool.setuptools.packages.find]
 where = ["harness"]
 
+[tool.setuptools.package-data]
+patchwork = ["sandbox_image/Dockerfile"]
+
 [tool.pytest.ini_options]
 testpaths = ["harness/tests"]

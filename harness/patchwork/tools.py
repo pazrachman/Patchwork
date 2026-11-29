@@ -1,4 +1,4 @@
-"""Tools the model can call natively: read_file and apply_diff.
+"""Tools the model can call natively: read_file, apply_diff and run_tests.
 
 execute_tool never raises. Every problem becomes an error string the model can read and act on.
 """
@@ -7,9 +7,10 @@ import json
 import logging
 from typing import Callable
 
-from . import patching
+from . import patching, sandbox
 from .edits import file_hash
 from .patching import PatchError
+from .sandbox import TestRun
 from .tracing import tool
 from .workspace import Workspace, WorkspaceError
 
@@ -55,10 +56,21 @@ TOOL_SCHEMAS: list[dict] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_tests",
+            "description": (
+                "Run the project's unit tests (pytest) on the current workspace files in an isolated "
+                "sandbox and report passed/failed counts, failing tests with their messages, and output."
+            ),
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
 ]
 
 # name -> required string arguments
-_REQUIRED_ARGS = {"read_file": ("path",), "apply_diff": ("diff",)}
+_REQUIRED_ARGS = {"read_file": ("path",), "apply_diff": ("diff",), "run_tests": ()}
 
 Approver = Callable[[str], bool]
 
@@ -68,6 +80,11 @@ DECLINED = "The user declined this change. No files were changed."
 def is_success(output: str) -> bool:
     """True when a tool output reports success (not an error or a declined change)."""
     return not output.startswith("Error") and output != DECLINED
+
+
+TestRunHandler = Callable[[TestRun], None]
+
+DEFAULT_TEST_TIMEOUT = 60.0
 
 
 # Workspace-relative path -> sha256 of the content the model last saw (read or wrote).
@@ -176,6 +193,35 @@ def _apply_diff(ws: Workspace, diff: str, approve: Approver, read_hashes: ReadHa
     return f"Patch applied to {', '.join(files)} (via {method})."
 
 
+def format_test_run(run: TestRun) -> str:
+    """What the model sees after run_tests: summary, failures, exit status and trimmed output."""
+    exit_text = f"exit code {run.exit_code}" if run.exit_code is not None else "no exit code"
+    if run.status == "passed":
+        lines = [f"All tests passed: {run.summary} ({exit_text})."]
+    elif run.status == "failed":
+        lines = [f"Tests failed: {run.summary} ({exit_text})."]
+    elif run.status == "no tests":
+        lines = [f"No tests ran: {run.reason} ({exit_text})."]
+    else:  # error / timeout: the tests could not give an answer
+        lines = [f"Error: tests could not run ({run.status}): {run.reason} ({exit_text})."]
+    if run.failures:
+        lines.append("Failing tests:")
+        lines += [f"- {f.name}: {f.message}" if f.message else f"- {f.name}" for f in run.failures]
+    if run.output:
+        lines += ["Output (trimmed):", run.output]
+    return "\n".join(lines)
+
+
+def _run_tests(ws: Workspace, timeout: float, on_test_run: TestRunHandler | None) -> str:
+    run = sandbox.run_tests(ws, timeout)
+    if on_test_run is not None:
+        try:
+            on_test_run(run)
+        except Exception:  # a display bug must not hide the result from the model
+            log.exception("on_test_run callback failed")
+    return format_test_run(run)
+
+
 @tool(name="tool_call")
 def execute_tool(
     ws: Workspace,
@@ -183,11 +229,15 @@ def execute_tool(
     arguments_json: str | None,
     approve: Approver,
     read_hashes: ReadHashes | None = None,
+    test_timeout: float = DEFAULT_TEST_TIMEOUT,
+    on_test_run: TestRunHandler | None = None,
 ) -> str:
     """Run one tool call and return the text to send back to the model. Never raises.
 
     When read_hashes is given, read_file records what the model saw and apply_diff refuses to
     edit an existing file that was never read or that changed since. None disables the check.
+    run_tests runs the workspace's tests in the Docker sandbox; on_test_run receives the full
+    TestRun (for display) before the text for the model is returned.
     """
     try:
         if name not in _REQUIRED_ARGS:
@@ -199,6 +249,8 @@ def execute_tool(
             return f"Error: invalid arguments for {name}: {exc}"
         if name == "read_file":
             return _read_file(ws, args["path"], read_hashes)
+        if name == "run_tests":
+            return _run_tests(ws, test_timeout, on_test_run)
         return _apply_diff(ws, args["diff"], approve, read_hashes)
     except Exception as exc:  # last line of defence: report, don't crash
         log.exception("Tool %s failed unexpectedly", name)
