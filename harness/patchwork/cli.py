@@ -1,17 +1,27 @@
 """Patchwork command-line interface."""
 
+import logging
+import sys
 from pathlib import Path
 
 import typer
 from dotenv import find_dotenv, load_dotenv
 
 from . import __version__
+from .compare import run_comparison
+from .edits import EDIT_MODES, StaleFileError, apply_proposal, propose_edit
 from .llm import ModelError, chat
+from .patching import PatchError, apply_patch
 from .whole_file import ReplyFormatError, build_messages, parse_reply
 from .workspace import Workspace, WorkspaceError
 
 # Load .env before Typer reads options, so envvar defaults like PATCHWORK_MODEL work.
 load_dotenv(find_dotenv(usecwd=True))
+
+STATE_DIR = Path(".patchwork")  # local state: log file, comparison copies (git-ignored)
+LOG_FILE = STATE_DIR / "patchwork.log"
+
+log = logging.getLogger("patchwork")
 
 app = typer.Typer(
     help="Patchwork - a terminal coding agent that writes and edits code in a workspace folder.",
@@ -23,31 +33,64 @@ BANNER = """
 |  PATCHWORK  -  your terminal coding agent|
 +------------------------------------------+"""
 
+WorkspaceOpt = typer.Option(Path("demo"), "--workspace", "-w", help="Folder the model may read and change.")
+ModelOpt = typer.Option(None, "--model", "-m", envvar="PATCHWORK_MODEL", help="OpenRouter model ID.")
+
+
+def setup_logging(verbose: bool) -> None:
+    STATE_DIR.mkdir(exist_ok=True)
+    handlers: list[logging.Handler] = [logging.FileHandler(LOG_FILE, encoding="utf-8")]
+    if verbose:
+        handlers.append(logging.StreamHandler(sys.stderr))
+    logging.basicConfig(
+        level=logging.DEBUG,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=handlers,
+        force=True,
+    )
+    # httpx logs request URLs at INFO; keep our log focused on Patchwork.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 
 @app.callback()
-def main() -> None:
-    """Patchwork - your own coding harness."""
+def main(verbose: bool = typer.Option(False, "--verbose", "-v", help="Also print log messages to the terminal.")) -> None:
+    """Patchwork - your own coding harness. Logs go to .patchwork/patchwork.log."""
+    setup_logging(verbose)
 
 
-@app.command()
-def run(
-    workspace: Path = typer.Option(Path("demo"), "--workspace", "-w", help="Folder the model may read and change."),
-    model: str = typer.Option(None, "--model", "-m", envvar="PATCHWORK_MODEL", help="OpenRouter model ID."),
-) -> None:
-    """Start an interactive session: type a request, Patchwork writes the file."""
-    
+def _open_workspace(workspace: Path) -> Workspace:
     try:
-        ws = Workspace(workspace)
+        return Workspace(workspace)
     except WorkspaceError as exc:
         typer.secho(str(exc), fg=typer.colors.RED)
         raise typer.Exit(1)
 
+
+# ---------------------------------------------------------------- run
+
+
+@app.command()
+def run(
+    workspace: Path = WorkspaceOpt,
+    model: str = ModelOpt,
+    edit_mode: str = typer.Option("diff", "--edit-mode", "-e", help="How the model edits an existing file: diff or whole."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Apply edits without asking (automatic edits)."),
+    max_attempts: int = typer.Option(2, "--max-attempts", help="Model calls allowed per edit, including retries."),
+) -> None:
+    """Start an interactive session: type a request, Patchwork writes or edits the file."""
+    if edit_mode not in EDIT_MODES:
+        typer.secho(f"--edit-mode must be one of {EDIT_MODES}", fg=typer.colors.RED)
+        raise typer.Exit(1)
+    ws = _open_workspace(workspace)
     if not model:
         model = typer.prompt("OpenRouter model ID")
 
     typer.secho(BANNER, fg=typer.colors.CYAN)
-    typer.echo(f"Patchwork v{__version__} | model: {model} | workspace: {ws.root}")
+    typer.echo(f"Patchwork v{__version__} | model: {model} | edit mode: {edit_mode} | workspace: {ws.root}")
+    typer.echo(f"Edits: {'automatic' if yes else 'ask before applying'} | log: {LOG_FILE}")
     typer.echo("Type a request, or 'exit' to quit.\n")
+    log.info("Session start: model=%s mode=%s workspace=%s", model, edit_mode, ws.root)
 
     current_path = _find_current_file(ws)
     if current_path:
@@ -63,7 +106,11 @@ def run(
             break
         if not request:
             continue
-        current_path = _handle_request(ws, model, request, current_path)
+        log.info("Request: %s", request)
+        if current_path is None:
+            current_path = _create_file(ws, model, request)
+        else:
+            _edit_file(ws, model, request, current_path, edit_mode, yes, max_attempts)
 
 
 def _find_current_file(ws: Workspace) -> str | None:
@@ -71,35 +118,139 @@ def _find_current_file(ws: Workspace) -> str | None:
     return files[0] if len(files) == 1 else None
 
 
-def _handle_request(ws: Workspace, model: str, request: str, current_path: str | None) -> str | None:
-    current_content = ws.read(current_path) if current_path else None
-    messages = build_messages(request, current_path, current_content)
-
+def _create_file(ws: Workspace, model: str, request: str) -> str | None:
+    """First request: the model writes the whole file."""
     typer.echo("Thinking...")
     try:
-        result = chat(messages, model)
+        result = chat(build_messages(request, None, None), model)
         path, content = parse_reply(result.content)
-        if current_path and path != current_path:
-            typer.secho(f"Model renamed the file to {path}; keeping {current_path}.", fg=typer.colors.YELLOW)
-            path = current_path
         written = ws.write(path, content)
     except (ModelError, ReplyFormatError, WorkspaceError) as exc:
+        log.exception("Create request failed")
         typer.secho(f"Failed: {exc}. No files were changed.", fg=typer.colors.RED)
-        return current_path
-
-    action = "Updated" if current_path else "Created"
-    typer.secho(f"{action} {ws.relative(written)} ({len(content.splitlines())} lines)", fg=typer.colors.GREEN)
-    typer.echo(_format_stats(result))
+        return None
+    typer.secho(f"Created {ws.relative(written)} ({len(content.splitlines())} lines)", fg=typer.colors.GREEN)
+    typer.echo(
+        f"  model calls: 1 | input tokens: {_show(result.prompt_tokens)} | output tokens: "
+        f"{_show(result.completion_tokens)} | time: {result.elapsed:.1f}s | cost: {_show(result.cost, '${:.5f}')}\n"
+    )
     return path
 
 
-def _format_stats(result) -> str:
-    def show(value, fmt="{}"):
-        return fmt.format(value) if value is not None else "unavailable"
+def _edit_file(ws, model, request, path, mode, yes, max_attempts) -> None:
+    typer.echo(f"Thinking... ({mode} mode)")
+    proposal = propose_edit(ws, model, request, path, mode, max_attempts)
+    typer.echo(_format_usage(proposal.usage))
+    if not proposal.ok:
+        typer.secho(f"Edit failed: {proposal.error}. No files were changed.", fg=typer.colors.RED)
+        return
 
+    typer.echo()
+    print_diff(proposal.preview())
+    if not yes and not typer.confirm("Apply this change?", default=True):
+        typer.echo("Skipped. No files were changed.\n")
+        log.info("User rejected the edit")
+        return
+    try:
+        method = apply_proposal(ws, proposal)
+    except (PatchError, StaleFileError, WorkspaceError) as exc:
+        log.exception("Applying the edit failed")
+        typer.secho(f"Not applied: {exc}. No files were changed.", fg=typer.colors.RED)
+        return
+    typer.secho(f"Updated {path} ({method})\n", fg=typer.colors.GREEN)
+
+
+# ---------------------------------------------------------------- apply
+
+
+@app.command("apply")
+def apply_cmd(
+    patch_file: Path = typer.Argument(..., help="A unified diff file to apply to the workspace."),
+    workspace: Path = WorkspaceOpt,
+) -> None:
+    """Apply a diff through the same safety checks the model's diffs go through."""
+    ws = _open_workspace(workspace)
+    patch = patch_file.read_text(encoding="utf-8")
+    print_diff(patch)
+    try:
+        method = apply_patch(ws, patch)
+    except PatchError as exc:
+        log.exception("Manual patch rejected")
+        typer.secho(f"Rejected: {exc}. No files were changed.", fg=typer.colors.RED)
+        raise typer.Exit(1)
+    typer.secho(f"Applied ({method})", fg=typer.colors.GREEN)
+
+
+# ---------------------------------------------------------------- compare
+
+
+@app.command()
+def compare(
+    request: str = typer.Argument(..., help="The change to request in both modes."),
+    file: str = typer.Option(..., "--file", "-f", help="File inside the workspace to change, e.g. cost_calc.py."),
+    test: str = typer.Option(None, "--test", "-t", help="Command that checks the change (run inside each copy)."),
+    expect: str = typer.Option(None, "--expect", help="Text the test command must print to pass."),
+    workspace: Path = WorkspaceOpt,
+    model: str = ModelOpt,
+    max_attempts: int = typer.Option(2, "--max-attempts", help="Model calls allowed per edit, including retries."),
+) -> None:
+    """Request the same change as a whole file and as a diff, then compare the results."""
+    ws = _open_workspace(workspace)
+    if not model:
+        model = typer.prompt("OpenRouter model ID")
+    out_root = STATE_DIR / "compare"
+    typer.echo(f"Model: {model} | file: {file} | copies in {out_root}/whole and {out_root}/diff")
+    typer.echo(f"Test: {test or 'none'}{f'  (expect {expect!r})' if expect else ''}\n")
+
+    rows = run_comparison(ws, model, request, file, out_root, test, expect, max_attempts)
+
+    header = (
+        f"{'mode':<6} {'edit':<8} {'applied with':<14} {'test':<8} {'calls':>5} "
+        f"{'out tokens':>10} {'time':>7} {'cost':>10}"
+    )
+    typer.echo(header)
+    typer.echo("-" * len(header))
+    for row in rows:
+        u = row.proposal.usage
+        how = row.edit_detail.removeprefix("applied with ") if row.edit == "applied" else "-"
+        typer.echo(
+            f"{row.mode:<6} {row.edit:<8} {how:<14} {row.test.status:<8} {u.calls:>5} {_show(u.output_tokens):>10} "
+            f"{u.elapsed:>6.1f}s {_show(u.cost, '${:.5f}'):>10}"
+        )
+    typer.echo()
+    for row in rows:
+        if row.edit == "FAILED":
+            typer.secho(f"{row.mode}: edit failed - {row.edit_detail}", fg=typer.colors.RED)
+        if row.test.status not in ("PASS", "not run"):
+            typer.secho(f"{row.mode}: test {row.test.status} - {row.test.detail}", fg=typer.colors.YELLOW)
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def print_diff(diff: str) -> None:
+    for line in diff.splitlines():
+        if line.startswith(("+++", "---")):
+            typer.secho(line, bold=True)
+        elif line.startswith("+"):
+            typer.secho(line, fg=typer.colors.GREEN)
+        elif line.startswith("-"):
+            typer.secho(line, fg=typer.colors.RED)
+        elif line.startswith("@@"):
+            typer.secho(line, fg=typer.colors.CYAN)
+        else:
+            typer.echo(line)
+    typer.echo()
+
+
+def _show(value, fmt="{}"):
+    return fmt.format(value) if value is not None else "unavailable"
+
+
+def _format_usage(usage) -> str:
     return (
-        f"  input tokens: {show(result.prompt_tokens)} | output tokens: {show(result.completion_tokens)} | "
-        f"time: {result.elapsed:.1f}s ({result.attempts} attempt(s)) | cost: {show(result.cost, '${:.5f}')}\n"
+        f"  model calls: {usage.calls} | input tokens: {_show(usage.input_tokens)} | output tokens: "
+        f"{_show(usage.output_tokens)} | time: {usage.elapsed:.1f}s | cost: {_show(usage.cost, '${:.5f}')}"
     )
 
 

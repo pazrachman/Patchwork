@@ -1,5 +1,6 @@
 """Direct calls to the OpenRouter chat completions API (no SDK)."""
 
+import logging
 import os
 import time
 from dataclasses import dataclass
@@ -8,6 +9,9 @@ import httpx
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
+
+# Never log request headers: they contain the API key.
+log = logging.getLogger(__name__)
 
 
 class ModelError(Exception):
@@ -49,10 +53,18 @@ def chat(messages: list[dict], model: str, timeout: float = 120.0, max_retries: 
             last_error = f"network error: {exc}"
         else:
             if response.status_code == 200:
-                return _parse_response(response.json(), model, start, attempt)
+                result = _parse_response(response.json(), model, start, attempt)
+                log.info(
+                    "model=%s in=%s out=%s cost=%s time=%.1fs attempts=%d",
+                    result.model, result.prompt_tokens, result.completion_tokens,
+                    result.cost, result.elapsed, attempt,
+                )
+                return result
             last_error = f"HTTP {response.status_code}: {_error_message(response)}"
             if response.status_code not in RETRY_STATUS_CODES:
+                log.error("Model call to %s failed: %s", model, last_error)
                 break
+        log.warning("Attempt %d to %s failed: %s", attempt, model, last_error)
         if attempt <= max_retries:
             time.sleep(2 ** attempt)
 
