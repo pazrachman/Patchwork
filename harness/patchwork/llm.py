@@ -3,7 +3,7 @@
 import logging
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 
@@ -20,7 +20,7 @@ class ModelError(Exception):
 
 @dataclass
 class ChatResult:
-    content: str
+    content: str | None  # None when the model only made tool calls
     model: str
     prompt_tokens: int | None
     completion_tokens: int | None
@@ -28,9 +28,17 @@ class ChatResult:
     elapsed: float  # seconds, including retries
     attempts: int
     reasoning_tokens: int | None = None
+    tool_calls: list[dict] = field(default_factory=list)
+    message: dict = field(default_factory=dict)  # raw assistant message, ready to append to history
 
 
-def chat(messages: list[dict], model: str, timeout: float = 120.0, max_retries: int = 2) -> ChatResult:
+def chat(
+    messages: list[dict],
+    model: str,
+    timeout: float = 120.0,
+    max_retries: int = 2,
+    tools: list[dict] | None = None,
+) -> ChatResult:
     api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
         raise ModelError("OPENROUTER_API_KEY is not set (see .env.example)")
@@ -44,6 +52,8 @@ def chat(messages: list[dict], model: str, timeout: float = 120.0, max_retries: 
         "messages": messages,
         "usage": {"include": True},  # ask OpenRouter to report token counts and cost
     }
+    if tools:
+        payload["tools"] = tools
 
     start = time.perf_counter()
     last_error = "unknown error"
@@ -56,9 +66,9 @@ def chat(messages: list[dict], model: str, timeout: float = 120.0, max_retries: 
             if response.status_code == 200:
                 result = _parse_response(response.json(), model, start, attempt)
                 log.info(
-                    "model=%s in=%s out=%s cost=%s time=%.1fs attempts=%d",
+                    "model=%s in=%s out=%s cost=%s time=%.1fs attempts=%d tool_calls=%d",
                     result.model, result.prompt_tokens, result.completion_tokens,
-                    result.cost, result.elapsed, attempt,
+                    result.cost, result.elapsed, attempt, len(result.tool_calls),
                 )
                 return result
             last_error = f"HTTP {response.status_code}: {_error_message(response)}"
@@ -76,9 +86,15 @@ def _parse_response(data: dict, model: str, start: float, attempts: int) -> Chat
     if "error" in data:
         raise ModelError(f"OpenRouter error: {data['error']}")
     try:
-        content = data["choices"][0]["message"]["content"] or ""
-    except (KeyError, IndexError, TypeError) as exc:
+        message = data["choices"][0]["message"]
+        content = message.get("content")
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
         raise ModelError(f"Unexpected response shape: {exc}") from exc
+    tool_calls = message.get("tool_calls") or []
+    if not isinstance(tool_calls, list):
+        raise ModelError(f"Unexpected tool_calls shape: {type(tool_calls).__name__}")
+    if content is None and not tool_calls:
+        content = ""  # plain replies always carry a string
 
     usage = data.get("usage") or {}
     return ChatResult(
@@ -90,6 +106,8 @@ def _parse_response(data: dict, model: str, start: float, attempts: int) -> Chat
         elapsed=time.perf_counter() - start,
         attempts=attempts,
         reasoning_tokens=(usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
+        tool_calls=tool_calls,
+        message=message,
     )
 
 
