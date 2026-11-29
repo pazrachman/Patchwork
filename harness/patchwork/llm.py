@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from .tracing import task
+from .tracing import name_model_call_span, task
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -42,6 +42,7 @@ def chat(
     max_retries: int = 2,
     tools: list[dict] | None = None,
 ) -> ChatResult:
+    name_model_call_span()
     api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
         raise ModelError("OPENROUTER_API_KEY is not set (see .env.example)")

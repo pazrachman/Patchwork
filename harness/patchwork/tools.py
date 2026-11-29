@@ -17,7 +17,7 @@ from . import patching, sandbox
 from .edits import file_hash
 from .patching import PatchError
 from .sandbox import TestRun
-from .tracing import tool
+from .tracing import name_current_span, tool
 from .workspace import Workspace, WorkspaceError, is_binary
 
 log = logging.getLogger(__name__)
@@ -602,6 +602,7 @@ def execute_tool(
     (default: the Docker sandbox); on_test_run receives each full TestRun for display. apply_diff
     refuses to touch protected test files.
     """
+    name_current_span(f"tool: {name}")
     try:
         if name not in _REQUIRED_ARGS:
             known = ", ".join(_REQUIRED_ARGS)

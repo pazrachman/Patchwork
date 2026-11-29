@@ -12,19 +12,24 @@ library defaults: enabled, and auto-instrumenting httpx, requests and others. To
 "no key" meaning "no tracing at all", importing this module installs a disabled tracer
 (its spans are no-ops). init_tracing() swaps it for a real one only when a key is set.
 Modules that use the decorators import them from here, so this always runs first.
+
+Span names: the decorators give every span of a kind the same name, so the decorated
+functions rename their own span at runtime ("tool: search", "model call 2") with
+name_current_span() and name_model_call_span().
 """
 
 import logging
 import os
 
-from respan_tracing import RespanTelemetry, task, tool, workflow
+from respan_tracing import RespanTelemetry, get_client, task, tool, workflow
 from respan_tracing.core.tracer import RespanTracer
 
-__all__ = ["init_tracing", "task", "tool", "workflow"]
+__all__ = ["init_tracing", "name_current_span", "name_model_call_span", "task", "tool", "workflow"]
 
 log = logging.getLogger(__name__)
 
 _telemetry: RespanTelemetry | None = None
+_model_calls: tuple[str | None, int] = (None, 0)  # (trace id, model calls made in that trace)
 
 
 def ensure_disabled_default() -> None:
@@ -61,3 +66,34 @@ def init_tracing() -> bool:
         return False
     log.info("Respan tracing enabled")
     return True
+
+
+def _tracing_enabled() -> bool:
+    tracer = RespanTracer._instance
+    return tracer is not None and tracer.is_enabled
+
+
+def name_current_span(name: str) -> None:
+    """Rename the active span. A no-op when tracing is off (no warnings, no client created)."""
+    if not _tracing_enabled():
+        return
+    try:
+        get_client().update_current_span(name=name)
+    except Exception:  # tracing must never break a tool or model call
+        log.debug("Could not rename span to %r", name, exc_info=True)
+
+
+def name_model_call_span() -> None:
+    """Rename the active model call span to "model call <n>", n counting from 1 within its trace."""
+    global _model_calls
+    if not _tracing_enabled():
+        return
+    try:
+        trace_id = get_client().get_current_trace_id()
+    except Exception:
+        log.debug("Could not read the current trace id", exc_info=True)
+        return
+    last_trace, count = _model_calls
+    count = count + 1 if trace_id is not None and trace_id == last_trace else 1
+    _model_calls = (trace_id, count)
+    name_current_span(f"model call {count}")
