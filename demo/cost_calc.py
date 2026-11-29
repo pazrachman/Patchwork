@@ -19,64 +19,14 @@ Example:
 import argparse
 import sys
 
+from pricing import TOKENS_PER_UNIT, compute_cost
+from validators import (
+    parse_non_negative_float,
+    parse_non_negative_int,
+    parse_percentage,
+)
+
 __version__ = "1.0"
-
-TOKENS_PER_UNIT = 1_000_000.0
-
-
-def parse_non_negative_float(value: str) -> float:
-    """argparse type: accept a float that is not negative."""
-    try:
-        number = float(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"not a valid number: {value!r}")
-    if number < 0:
-        raise argparse.ArgumentTypeError(f"must not be negative: {value!r}")
-    return number
-
-
-def parse_non_negative_int(value: str) -> int:
-    """argparse type: accept an integer that is not negative."""
-    try:
-        number = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"not a valid integer: {value!r}")
-    if number < 0:
-        raise argparse.ArgumentTypeError(f"must not be negative: {value!r}")
-    return number
-
-
-def parse_percentage(value: str) -> float:
-    """argparse type: accept a float in the inclusive range 0..100."""
-    try:
-        number = float(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"not a valid number: {value!r}")
-    if number < 0 or number > 100:
-        raise argparse.ArgumentTypeError(
-            f"must be between 0 and 100 (inclusive), got {number:g}"
-        )
-    return number
-
-
-def compute_cost(
-    input_tokens: int,
-    output_tokens: int,
-    input_price: float,
-    output_price: float,
-    requests: int = 1,
-    discount: float = 0.0,
-) -> float:
-    """Return the total cost in USD.
-
-    Prices are given in USD per one million tokens. The per-call cost is
-    multiplied by ``requests`` (default 1) and then reduced by ``discount``
-    percent (default 0), which must be between 0 and 100.
-    """
-    input_cost = input_tokens / TOKENS_PER_UNIT * input_price
-    output_cost = output_tokens / TOKENS_PER_UNIT * output_price
-    total = (input_cost + output_cost) * requests
-    return total * (1.0 - discount / 100.0)
 
 
 def build_parser() -> argparse.ArgumentParser:
