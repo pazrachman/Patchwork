@@ -2,7 +2,7 @@
 
 import pytest
 
-from patchwork import tools, tracing
+from patchwork import models, tools, tracing
 from patchwork.sandbox import TestRun
 
 
@@ -16,6 +16,17 @@ def no_tracing(monkeypatch):
     monkeypatch.delenv("RESPAN_API_KEY", raising=False)
     yield
     tracing.ensure_disabled_default()
+
+
+@pytest.fixture(autouse=True)
+def fake_model_list(monkeypatch):
+    """Unit tests never fetch OpenRouter's model list."""
+    listed = [
+        {"id": "fake/model", "canonical_slug": "fake/model-20260101", "supported_parameters": ["tools", "seed"]},
+        {"id": "fake/other", "supported_parameters": ["tools"]},
+        {"id": "fake/no-tools", "supported_parameters": ["seed"]},
+    ]
+    monkeypatch.setattr(models, "fetch_models", lambda: listed)
 
 
 @pytest.fixture(autouse=True)

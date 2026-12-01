@@ -2,6 +2,7 @@
 
 import logging
 import os
+import posixpath
 import re
 import subprocess
 
@@ -13,7 +14,33 @@ _DIFF_BLOCK = re.compile(r"```(?:diff|patch|udiff)?[ \t]*\n(?P<body>.*?)```", re
 
 
 class PatchError(Exception):
-    """Raised when a diff is missing, malformed or does not apply."""
+    """Raised when a diff is missing, malformed, not allowed or does not apply."""
+
+
+# Git header lines that change files in ways the ---/+++ headers don't show. Lines inside a hunk
+# start with ' ', '+', '-' or a backslash, so file content never matches. Git accepts a mode only as a whole
+# line; 100644 (and, for deletes, 100755) is a regular file, 120000 would be a symlink.
+_NOT_PLAIN = (
+    ("rename or copy", re.compile(
+        r"(rename (from|to|old|new)|copy (from|to)|similarity index|dissimilarity index) "
+    )),
+    ("mode-change", re.compile(
+        r"(old mode|new mode) |new file mode (?!100644\s*$)|deleted file mode (?!100(644|755)\s*$)"
+        r"|index \S+\.\.\S+ (?!100(644|755)\s*$)"
+    )),
+    ("binary", re.compile(r"GIT binary patch|Binary files |Files .* and .* differ")),
+)
+
+
+def check_plain(patch: str) -> None:
+    """Raise PatchError unless the diff only edits, creates or deletes plain text files."""
+    for line in patch.split("\n"):  # only newlines, as git does
+        for kind, pattern in _NOT_PLAIN:
+            if pattern.match(line):
+                raise PatchError(
+                    f"the diff contains a {kind} line ({line.strip()[:80]!r}); only plain text edits, "
+                    "creates and deletes are allowed"
+                )
 
 
 def extract_diff(reply: str) -> str:
@@ -23,6 +50,10 @@ def extract_diff(reply: str) -> str:
     start = text.find("--- ")
     if start == -1:
         raise PatchError("Reply contains no unified diff (no '--- ' header)")
+    # Git headers before the first '--- ' are cut off below, so check them here: dropping a rename
+    # silently would apply something else than the model asked for.
+    if git_header := re.search(r"^diff --git ", text[:start], re.MULTILINE):
+        check_plain(text[git_header.start():])
     patch = text[start:]
     if "\n+++ " not in patch or "\n@@" not in patch:
         raise PatchError("Diff is incomplete (needs '---', '+++' and '@@' lines)")
@@ -61,28 +92,47 @@ def patch_files(patch: str) -> list[str]:
 
 
 def _validate_paths(ws: Workspace, patch: str) -> list[str]:
+    check_plain(patch)
     files = patch_files(patch)
     for path in files:
         try:
             ws.resolve(path)
         except WorkspaceError as exc:
             raise PatchError(str(exc)) from exc
+    # Every check above and in tools.py reads the ---/+++ headers. Git may see more: a file without
+    # them (an empty create or delete), or a quoted path like "\\160ytest.ini".
+    known = {posixpath.normpath(path) for path in files}
+    hidden = sorted(path for path in _git_paths(ws, patch) if posixpath.normpath(path) not in known)
+    if hidden:
+        raise PatchError(
+            f"the diff changes {', '.join(hidden)} without plain '---' and '+++' headers naming it; only plain "
+            "text edits, creates and deletes are allowed"
+        )
     return files
 
 
-def _git_apply(ws: Workspace, patch: str, check_only: bool) -> None:
-    args = ["git", "apply", f"-p{_strip_level(patch)}", "--recount", "--whitespace=nowarn", "--verbose"]
-    if check_only:
-        args.append("--check")
+def _git_paths(ws: Workspace, patch: str) -> list[str]:
+    """The files git itself would change. Empty when git can't parse the patch (it won't apply it either)."""
+    proc = _run_git_apply(ws, patch, ["--numstat", "-z"])
+    if proc.returncode != 0:
+        return []
+    return [entry.split("\t", 2)[2] for entry in proc.stdout.split("\0") if entry.count("\t") >= 2]
+
+
+def _run_git_apply(ws: Workspace, patch: str, extra: list[str]) -> subprocess.CompletedProcess:
+    args = ["git", "apply", f"-p{_strip_level(patch)}", "--recount", "--whitespace=nowarn", *extra]
     # Stop git from treating a parent folder (e.g. the Patchwork repo) as the repository.
     env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(ws.root.parent)}
     try:
-        proc = subprocess.run(
+        return subprocess.run(
             args, input=patch, text=True, cwd=ws.root, env=env, capture_output=True, timeout=30
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise PatchError(f"Could not run git apply: {exc}") from exc
 
+
+def _git_apply(ws: Workspace, patch: str, check_only: bool) -> None:
+    proc = _run_git_apply(ws, patch, ["--verbose", "--check"] if check_only else ["--verbose"])
     output = (proc.stdout + proc.stderr).strip()
     log.debug("git apply %s -> exit %s\n%s", "--check" if check_only else "", proc.returncode, output)
     if proc.returncode != 0:

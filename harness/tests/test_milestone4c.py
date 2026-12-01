@@ -239,6 +239,47 @@ def test_is_test_file(path, protected):
     assert is_test_file(path) is protected
 
 
+CONFIG_FILES = [
+    "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "setup.cfg", "tox.ini", "conftest.py", "pyproject.toml",
+]
+
+
+@pytest.mark.parametrize("path", [*CONFIG_FILES, "sub/pytest.ini", "./pytest.ini", "Pytest.INI"])
+def test_test_configuration_cannot_be_created(ws, path):
+    create = f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+[pytest]\n"
+    output = execute_tool(ws, "apply_diff", json.dumps({"diff": create}), approve_all, {})
+    assert output.startswith("Error: patch refused") and "is a protected test" in output
+    assert list(ws.walk_files()) == ["calc.py", "tests/test_calc.py"]
+
+
+@pytest.mark.parametrize("path", CONFIG_FILES)
+@pytest.mark.parametrize("new", ["b/{path}", "/dev/null"])
+def test_test_configuration_cannot_be_edited_or_deleted(ws, path, new):
+    ws.write(path, "old\n")
+    hunk = "@@ -1 +1 @@\n-old\n+new\n" if new != "/dev/null" else "@@ -1 +0,0 @@\n-old\n"
+    diff = f"--- a/{path}\n+++ {new.format(path=path)}\n{hunk}"
+    read_first = {path: tools.file_hash("old\n")}  # reading it first does not help
+    output = execute_tool(ws, "apply_diff", json.dumps({"diff": diff}), approve_all, read_first)
+    assert output.startswith(f"Error: patch refused: {path} is a protected test")
+    assert ws.read(path) == "old\n"
+    assert not execute_tool(ws, "read_file", json.dumps({"path": path}), approve_all).startswith("Error")
+
+
+@pytest.mark.parametrize("path", ["config.ini", "setup.py", "my_pytest.ini", "pyproject.toml.md", "pytest.ini/x.py"])
+def test_other_configuration_is_not_protected(path):
+    assert not tools.is_protected_file(path)
+
+
+def test_changed_test_configuration_marks_run_failed(ws):
+    def approve_and_tamper(diff):
+        (ws.root / "pytest.ini").write_text("[pytest]\naddopts = --collect-only\n")
+        return True
+
+    fake = FakeChat(reply(tool_calls=[read()]), reply(tool_calls=[edit("e1", DIRECT_FIX)]), reply("Done."))
+    result = run_agent(ws, "fake/model", "fix", 8, approve_and_tamper, fake, test_runner=FakeRunner(passed()))
+    assert result.verification_status == FAILED and "pytest.ini" in result.verification
+
+
 def test_new_test_file_cannot_be_created(ws):
     create = "--- /dev/null\n+++ b/test_extra.py\n@@ -0,0 +1 @@\n+def test_x(): pass\n"
     output = execute_tool(ws, "apply_diff", json.dumps({"diff": create}), approve_all, {})

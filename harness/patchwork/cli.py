@@ -8,14 +8,16 @@ from pathlib import Path
 import typer
 from dotenv import find_dotenv, load_dotenv
 
-from . import __version__
+from . import __version__, sandbox
 from .agent import AgentEvent, AgentResult, run_agent
 from .compare import run_comparison
 from .edits import EDIT_MODES, StaleFileError, apply_proposal, propose_edit
 from .llm import ModelError, chat
 from .lookup_eval import QuestionsError, load_questions, run_lookup_eval
+from .model_runs import RESULTS_FILE, SetupError, check_acceptance, format_table, resolve_tree, results_markdown, run_models
+from .models import UNKNOWN, check_model
 from .patching import PatchError, apply_patch, patch_files
-from .sandbox import TestRun
+from .sandbox import SandboxError, TestRun
 from .semantic import get_index
 from .tools import search_hit_count
 from .tracing import init_tracing
@@ -77,6 +79,46 @@ def _open_workspace(workspace: Path) -> Workspace:
         raise typer.Exit(1)
 
 
+# ---------------------------------------------------------------- model selection
+
+
+def _model_works(model: str, need_tools: bool = True) -> bool:
+    """Check a model and print why when it can't be used. An unreadable model list only warns."""
+    check = check_model(model, need_tools)
+    if check.rejected:
+        typer.secho(check.reason, fg=typer.colors.RED)
+    elif check.status == UNKNOWN:
+        typer.secho(f"{check.reason} Continuing without the check.", fg=typer.colors.YELLOW)
+    return not check.rejected
+
+
+def _choose_model(model: str | None, need_tools: bool = True) -> str:
+    """Ask for model IDs until one passes the check."""
+    model = (model or "").strip() or typer.prompt("OpenRouter model ID").strip()
+    while not _model_works(model, need_tools):
+        model = typer.prompt("Another OpenRouter model ID").strip()
+    return model
+
+
+def _switch_model(current: str, wanted: str, need_tools: bool) -> str:
+    """The /model command: the new model, or the current one when the user gives up."""
+    if not wanted:
+        typer.echo(f"Current model: {current}. Use /model <id> to switch.\n")
+        return current
+    while not _model_works(wanted, need_tools):
+        try:
+            wanted = input(f"Another model ID (Enter keeps {current}): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            typer.echo()
+            wanted = ""
+        if not wanted:
+            typer.echo(f"Keeping {current}.\n")
+            return current
+    log.info("Model switched: %s -> %s", current, wanted)
+    typer.secho(f"Model: {wanted}\n", fg=typer.colors.GREEN)
+    return wanted
+
+
 # ---------------------------------------------------------------- run
 
 
@@ -98,8 +140,8 @@ def run(
         typer.secho(f"--edit-mode must be one of {RUN_MODES}", fg=typer.colors.RED)
         raise typer.Exit(1)
     ws = _open_workspace(workspace)
-    if not model:
-        model = typer.prompt("OpenRouter model ID")
+    need_tools = edit_mode == "agent"  # diff and whole mode send plain messages
+    model = _choose_model(model, need_tools)
 
     typer.secho(BANNER, fg=typer.colors.CYAN)
     if edit_mode == "agent":
@@ -108,7 +150,7 @@ def run(
         limit = f"max attempts: {max_attempts}"
     typer.echo(f"Patchwork v{__version__} | model: {model} | edit mode: {edit_mode} | {limit} | workspace: {ws.root}")
     typer.echo(f"Edits: {'automatic' if yes else 'ask before applying'} | log: {LOG_FILE}")
-    typer.echo("Type a request, or 'exit' to quit.\n")
+    typer.echo("Type a request, /model <id> to switch models, or 'exit' to quit.\n")
     log.info(
         "Session start: model=%s mode=%s max_calls=%d test_timeout=%gs workspace=%s",
         model, edit_mode, max_calls, test_timeout, ws.root,
@@ -120,13 +162,17 @@ def run(
 
     while True:
         try:
-            request = input("patchwork> ").strip()
+            request = input(f"patchwork [{model}]> ").strip()
         except (EOFError, KeyboardInterrupt):
             typer.echo()
             break
         if request.lower() in {"exit", "quit"}:
             break
         if not request:
+            continue
+        command, *rest = request.split(maxsplit=1)
+        if command == "/model":
+            model = _switch_model(model, rest[0].strip() if rest else "", need_tools)
             continue
         log.info("Request: %s", request)
         if edit_mode == "agent":
@@ -506,6 +552,69 @@ def compare(
             typer.secho(f"{row.mode}: edit failed - {row.edit_detail}", fg=typer.colors.RED)
         if row.test.status not in ("PASS", "not run"):
             typer.secho(f"{row.mode}: test {row.test.status} - {row.test.detail}", fg=typer.colors.YELLOW)
+
+
+# ---------------------------------------------------------------- compare-models
+
+
+@app.command("compare-models")
+def compare_models(
+    models: tuple[str, str] = typer.Option(..., "--models", help="The two OpenRouter model IDs to compare."),
+    revision: str = typer.Option(..., "--revision", help="Git revision both models start from."),
+    request_file: Path = typer.Option(..., "--request-file", help="Text file with the request."),
+    acceptance: Path = typer.Option(..., "--acceptance", help="Folder with tests the models never see."),
+    workspace: Path = WorkspaceOpt,
+    max_calls: int = typer.Option(12, "--max-calls", min=1, help="Model calls allowed per model."),
+    test_timeout: float = typer.Option(60, "--test-timeout", min=1, help="Seconds a sandboxed test run may take."),
+) -> None:
+    """Give two models the same request on clean copies of a revision, then test both results."""
+    ws = _open_workspace(workspace)
+    # Everything that can be wrong is checked before any paid model call.
+    try:
+        request = request_file.read_text(encoding="utf-8").strip()
+        if not request:
+            raise SetupError(f"{request_file} is empty")
+        check_acceptance(acceptance, ws.root)
+        resolve_tree(ws.root, revision)
+        sandbox.ensure_image()
+    except (OSError, UnicodeDecodeError, SetupError, SandboxError) as exc:
+        typer.secho(f"Can't start: {exc}", fg=typer.colors.RED)
+        raise typer.Exit(1)
+    chosen: list[str] = []
+    for model in models:
+        model = _choose_model(model)
+        while model in chosen:
+            typer.secho(f"{model} is already in the comparison.", fg=typer.colors.RED)
+            model = _choose_model(None)
+        chosen.append(model)
+
+    out_root = STATE_DIR / "model-runs"
+    typer.echo(f"Revision: {revision} | max calls: {max_calls} | test timeout: {test_timeout:g}s | edits: automatic")
+
+    def on_start(model: str, folder: Path) -> None:
+        typer.secho(f"\n=== {model} -> {folder}", bold=True)
+
+    try:
+        sha, runs = run_models(
+            ws.root, revision, request, chosen, acceptance, out_root, sandbox.run_tests, max_calls, test_timeout,
+            chat_fn=chat, on_start=on_start, make_event_handler=lambda: EventPrinter(test_timeout),
+        )
+    except SetupError as exc:
+        typer.secho(f"Can't start: {exc}", fg=typer.colors.RED)
+        raise typer.Exit(1)
+    except KeyboardInterrupt:
+        log.warning("Model comparison interrupted by the user")
+        typer.secho(f"\nInterrupted. Versions made so far stay in {out_root}.", fg=typer.colors.YELLOW)
+        raise typer.Exit(1)
+
+    typer.echo(f"\n{format_table(runs)}")
+    for run in runs:
+        for reason in run.reasons:
+            typer.secho(f"{run.model}: {_shorten(reason, 300)}", fg=typer.colors.YELLOW)
+    results = out_root / RESULTS_FILE
+    out_root.mkdir(parents=True, exist_ok=True)
+    results.write_text(results_markdown(runs, revision, sha, request, max_calls), encoding="utf-8")
+    typer.echo(f"\nSaved to {results}")
 
 
 # ---------------------------------------------------------------- helpers

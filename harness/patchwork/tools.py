@@ -18,7 +18,7 @@ from .edits import file_hash
 from .patching import PatchError
 from .sandbox import TestRun
 from .tracing import tool
-from .workspace import Workspace, WorkspaceError, is_binary, is_test_file
+from .workspace import Workspace, WorkspaceError, is_binary, is_protected_file, is_test_file
 
 log = logging.getLogger(__name__)
 
@@ -149,7 +149,10 @@ TOOL_SCHEMAS: list[dict] = [
                 "headers with paths relative to the workspace root, '@@' hunk headers, and enough "
                 "unchanged context lines to locate each change. The whole diff applies or nothing does. "
                 "After a successful edit the test suite runs automatically and the result is included. "
-                "Test files (tests/, test_*.py, *_test.py, conftest.py) are protected and cannot be edited."
+                "Test files (tests/, test_*.py, *_test.py, conftest.py) and test configuration (pytest.ini, "
+                ".pytest.ini, pytest.toml, .pytest.toml, setup.cfg, tox.ini, pyproject.toml) are protected and "
+                "cannot be edited or created. Only plain text edits, creates and deletes are allowed: no "
+                "rename, copy, mode-change or binary lines."
             ),
             "parameters": {
                 "type": "object",
@@ -480,10 +483,10 @@ def default_test_runner(ws: Workspace, timeout: float) -> TestRun:
 
 
 def test_file_hashes(ws: Workspace) -> dict[str, str]:
-    """sha256 of every protected test file in the workspace, by workspace-relative path."""
+    """sha256 of every protected file (tests and test configuration) in the workspace, by workspace-relative path."""
     hashes = {}
     for rel in ws.walk_files(skip_binary=False):
-        if is_test_file(rel):
+        if is_protected_file(rel):
             hashes[rel] = hashlib.sha256((ws.root / rel).read_bytes()).hexdigest()
     return hashes
 
@@ -528,12 +531,13 @@ def _apply_diff(
         files = [ws.relative(ws.resolve(f)) for f in patching.patch_files(patch)]
     except (PatchError, WorkspaceError) as exc:
         return f"Error: patch rejected: {exc}. No files were changed."
-    protected = [rel for rel in files if is_test_file(rel)]
+    protected = [rel for rel in files if is_protected_file(rel)]
     if protected:
-        log.warning("Refused a diff touching protected test files: %s", ", ".join(protected))
+        log.warning("Refused a diff touching protected files: %s", ", ".join(protected))
+        kind = "test file" if any(is_test_file(rel) for rel in protected) else "test configuration file"
         return (
-            f"Error: patch refused: {', '.join(protected)} is a protected test file. The tests define "
-            "the correct behavior: fix the program so they pass, and do not change the tests. "
+            f"Error: patch refused: {', '.join(protected)} is a protected {kind}. The tests define "
+            "the correct behavior: fix the program so they pass, and do not change the tests or how they run. "
             "No files were changed."
         )
     if read_hashes is not None and (problem := _check_seen(ws, files, read_hashes)):
@@ -624,7 +628,7 @@ def execute_tool(
     Workspace.walk_files allows, the same exclusions Workspace.resolve enforces.
     run_tests, and every successful apply_diff, run the workspace's tests with test_runner
     (default: the Docker sandbox); on_test_run receives each full TestRun for display. apply_diff
-    refuses to touch protected test files.
+    refuses to touch protected test files and test configuration.
     """
     try:
         if name not in _REQUIRED_ARGS:

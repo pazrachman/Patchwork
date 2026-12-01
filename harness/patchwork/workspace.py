@@ -46,6 +46,24 @@ def is_test_file(rel: str) -> bool:
     )
 
 
+# Files that decide how pytest runs (conftest.py is already a test file). Editing one could hide
+# failing tests as surely as editing a test.
+TEST_CONFIG_NAMES = {
+    "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "setup.cfg", "tox.ini", "conftest.py",
+    "pyproject.toml",
+}
+
+
+def is_test_config(rel: str) -> bool:
+    """Protected test configuration, in any folder (any letter case, for file systems that ignore it)."""
+    return PurePosixPath(rel).name.lower() in TEST_CONFIG_NAMES
+
+
+def is_protected_file(rel: str) -> bool:
+    """Files the model may read but never change: test files and test configuration."""
+    return is_test_file(rel) or is_test_config(rel)
+
+
 def is_binary(path: Path) -> bool:
     """A file is treated as binary when its first bytes contain a NUL byte (or it can't be read)."""
     try:

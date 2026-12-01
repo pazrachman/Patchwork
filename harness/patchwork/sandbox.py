@@ -191,7 +191,7 @@ def copy_workspace(ws: Workspace, dest: Path) -> None:
     shutil.copytree(ws.root, dest, symlinks=True, ignore=ignore, dirs_exist_ok=True)
 
 
-def docker_command(mount: Path, name: str) -> list[str]:
+def docker_command(mount: Path, name: str, paths: tuple[str, ...] = ()) -> list[str]:
     command = [
         DOCKER, "run", "--rm",
         "--network", "none",
@@ -204,13 +204,16 @@ def docker_command(mount: Path, name: str) -> list[str]:
     ]
     if hasattr(os, "getuid"):  # run as the current user, not root
         command += ["--user", f"{os.getuid()}:{os.getgid()}"]
-    command += ["-v", f"{mount}:/work", "-w", "/work", IMAGE, *PYTEST_ARGS]
+    command += ["-v", f"{mount}:/work", "-w", "/work", IMAGE, *PYTEST_ARGS, *paths]
     # No -e / --env-file: the container gets only the image's own environment.
     return command
 
 
-def run_tests(ws: Workspace, timeout: float = 60) -> TestRun:
-    """Run pytest for a disposable copy of the workspace in the sandbox. Never raises."""
+def run_tests(ws: Workspace, timeout: float = 60, *paths: str) -> TestRun:
+    """Run pytest for a disposable copy of the workspace in the sandbox. Never raises.
+
+    paths limits the run to some test files or folders; by default every test runs.
+    """
     name = f"patchwork-test-{uuid.uuid4().hex[:12]}"
     result = TestRun(command="", timeout=timeout, status="error")
     start = time.perf_counter()
@@ -224,7 +227,7 @@ def run_tests(ws: Workspace, timeout: float = 60) -> TestRun:
             return result
 
         copy_workspace(ws, temp)
-        command = docker_command(temp, name)
+        command = docker_command(temp, name, paths)
         result.command = shlex.join(command)
         log.info("Running tests in sandbox (timeout %ss): %s", timeout, result.command)
         try:

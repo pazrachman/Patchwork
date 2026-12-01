@@ -43,10 +43,12 @@ You can only change files with the apply_diff tool, which takes a unified diff:
 - Always read a file (read_file or read_lines) before editing it, and copy context lines exactly \
 from what you read.
 - Keep each diff focused on the requested change. One diff may change several files.
+- Only plain text edits, creates and deletes: no rename, copy, mode-change or binary lines.
 - If a tool returns an error, read the message, fix the problem and try again.
 - After every successful apply_diff the harness runs the full test suite and adds the result to \
 the tool result. If tests fail, read the failure messages and fix the program in your next edit.
-- Test files (anything under tests/, test_*.py, *_test.py, conftest.py) are protected: they define \
+- Test files (anything under tests/, test_*.py, *_test.py, conftest.py) and test configuration \
+(pytest.ini, .pytest.ini, pytest.toml, .pytest.toml, setup.cfg, tox.ini, pyproject.toml) are protected: they define \
 the correct behavior. Never try to change them; fix the program instead.
 - run_tests runs the tests without editing, e.g. to see the starting state.
 
@@ -149,7 +151,7 @@ def run_agent(
     ]
     result = AgentResult(final_text="", calls=0, max_calls=max_calls, stop_reason=STOP_LIMIT)
     read_hashes: ReadHashes = {}  # what the model has seen, for read-before-edit and stale checks
-    tests_before = test_file_hashes(ws)  # protected test files must be identical at the end
+    tests_before = test_file_hashes(ws)  # protected files must be identical at the end
     start = time.perf_counter()
     log.info("Agent run start: model=%s max_calls=%d workspace=%s request=%r", model, max_calls, ws.root, request)
 
