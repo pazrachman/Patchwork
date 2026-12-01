@@ -1,9 +1,9 @@
 """Semantic code search: find Python code by meaning, with a local embedding model.
 
-Each Python file the workspace shows (Workspace.walk_files, so the usual exclusions apply) is
-split with the ast module into one chunk per function, method and class, plus one chunk for the
+Each Python program file the workspace shows (Workspace.walk_files, so the usual exclusions apply;
+test files are skipped, by the same rule that protects them from edits) is split with the ast module into one chunk per function, method and class, plus one chunk for the
 module-level code that is outside all of them. Chunks are embedded with fastembed
-(BAAI/bge-small-en-v1.5, downloaded once to fastembed's default cache, outside the repo) and
+(BAAI/bge-small-en-v1.5, downloaded once to ~/.cache/patchwork/fastembed unless FASTEMBED_CACHE_PATH is set) and
 stored under <workspace>/.patchwork/index/ together with the sha256 of every file. refresh()
 re-embeds only files that were added or changed and drops deleted ones, so searching after a
 small edit is fast. The index folder is itself excluded from the workspace, so the model never
@@ -28,11 +28,12 @@ from typing import Protocol, Sequence
 
 import numpy as np
 
-from .workspace import Workspace
+from .workspace import Workspace, is_test_file
 
 log = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "BAAI/bge-small-en-v1.5"
+CACHE_ENV = "FASTEMBED_CACHE_PATH"
 # bge models are trained to match a query written like this against plain passages.
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 INDEX_DIR = PurePosixPath(".patchwork/index")
@@ -122,6 +123,12 @@ class Embedder(Protocol):
     def embed_query(self, text: str) -> np.ndarray: ...
 
 
+def use_permanent_cache() -> None:
+    """Keep the model in ~/.cache, not fastembed's default temp folder, unless the user chose a place."""
+    if not os.environ.get(CACHE_ENV, "").strip():
+        os.environ[CACHE_ENV] = str(Path.home() / ".cache" / "patchwork" / "fastembed")
+
+
 class FastEmbedEmbedder:
     """fastembed's TextEmbedding. The model loads on first use (downloading it the first time)."""
 
@@ -131,6 +138,7 @@ class FastEmbedEmbedder:
 
     def _load(self):
         if self._model is None:
+            use_permanent_cache()
             from fastembed import TextEmbedding  # imported here: loading onnxruntime is slow
 
             start = time.perf_counter()
@@ -248,7 +256,7 @@ class SemanticIndex:
     def _current_files(self) -> dict[str, bytes]:
         found = {}
         for rel in self.ws.walk_files():
-            if not rel.endswith(".py"):
+            if not rel.endswith(".py") or is_test_file(rel):
                 continue
             path = self.ws.root / rel
             try:
@@ -317,6 +325,10 @@ class SemanticIndex:
         if k < 1:
             raise ValueError("k must be at least 1")
         self.refresh()
+        return self.lookup(query, k)
+
+    def lookup(self, query: str, k: int = 5) -> list[SearchResult]:
+        """Rank the chunks of the index as it is now, without refreshing it first."""
         if not self.chunks:
             return []
         q = _normalize(self.embedder.embed_query(query.strip()))[0]

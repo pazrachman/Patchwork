@@ -13,6 +13,7 @@ from .agent import AgentEvent, AgentResult, run_agent
 from .compare import run_comparison
 from .edits import EDIT_MODES, StaleFileError, apply_proposal, propose_edit
 from .llm import ModelError, chat
+from .lookup_eval import QuestionsError, load_questions, run_lookup_eval
 from .patching import PatchError, apply_patch, patch_files
 from .sandbox import TestRun
 from .semantic import get_index
@@ -409,6 +410,58 @@ def semantic(
             f"{stats.total_chunks} in total)", dim=True,
         )
     typer.secho(f"Lookup: {total - indexing:.2f}s", dim=True)
+
+
+# ---------------------------------------------------------------- lookup-eval
+
+
+@app.command("lookup-eval")
+def lookup_eval(
+    questions_file: Path = typer.Argument(..., help="JSON file with the questions and their marked answers."),
+    workspace: Path = WorkspaceOpt,
+) -> None:
+    """Compare grep and semantic search on the same questions and the same program files."""
+    ws = _open_workspace(workspace)
+    try:
+        questions = load_questions(questions_file)
+    except QuestionsError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(1)
+    try:
+        report = run_lookup_eval(get_index(ws), questions)
+    except Exception as exc:  # e.g. the model could not be downloaded or loaded
+        log.exception("Lookup evaluation failed")
+        typer.secho(f"Lookup evaluation failed: {exc}", fg=typer.colors.RED)
+        raise typer.Exit(1)
+
+    typer.echo(
+        f"Indexing: {report.index_time:.2f}s ({report.index_note}) | model warm-up: {report.warmup_time:.2f}s | "
+        "neither is part of the lookup times"
+    )
+    for q in report.questions:
+        typer.secho(f"\n{q.question.id}. [{q.question.kind}] {q.question.question}", bold=True)
+        if q.unknown_answers:
+            typer.secho(f"   warning: no such chunk: {', '.join(q.unknown_answers)}", fg=typer.colors.YELLOW)
+        typer.echo(f"   grep terms: {', '.join(repr(t) for t in q.question.grep_terms)}")
+        typer.echo(f"   semantic query: {q.question.semantic_query!r}")
+        for method in q.methods:
+            verdict = "hit" if method.hit else "miss"
+            typer.secho(
+                f"   {method.method}: {verdict} ({method.seconds * 1000:.2f} ms)",
+                fg=typer.colors.GREEN if method.hit else typer.colors.RED,
+            )
+            for rank, found in enumerate(method.found, start=1):
+                mark = "✓" if found.correct else " "
+                typer.echo(f"     {mark} {rank}. {found.name}  {found.path}:{found.start}-{found.end}")
+            if not method.found:
+                typer.echo("       (nothing found)")
+
+    typer.echo()
+    header = f"{'method':<10} {'hits':>6} {'avg lookup (ms)':>16}"
+    typer.echo(header)
+    typer.echo("-" * len(header))
+    for row in report.summary():
+        typer.echo(f"{row.method:<10} {f'{row.hits}/{row.total}':>6} {row.avg_ms:>16.2f}")
 
 
 # ---------------------------------------------------------------- compare

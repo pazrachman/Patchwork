@@ -78,9 +78,8 @@ def test_spans_are_created_and_never_contain_api_keys(tmp_path, monkeypatch):
 
     names = [s.name for s in spans]
     assert any("agent_run" in n for n in names), names
-    assert "model call 1" in names and "model call 2" in names, names
-    assert "tool: read_file" in names, names
-    assert not any("model_call" in n or "tool_call" in n for n in names), names
+    assert sum("model_call" in n for n in names) == 2, names
+    assert any("tool_call" in n for n in names), names
 
     dumped = " ".join(f"{k}={v}" for s in spans for k, v in (s.attributes or {}).items())
     assert "read it" in dumped  # inputs really are captured, so the check below means something

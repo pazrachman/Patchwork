@@ -1,0 +1,34 @@
+[
+  {
+    "id": 1,
+    "kind": "exact name",
+    "question": "where is compute_cost defined?",
+    "answers": ["pricing.compute_cost"],
+    "grep_terms": ["def compute_cost"],
+    "semantic_query": "compute_cost function"
+  },
+  {
+    "id": 2,
+    "kind": "exact name",
+    "question": "where is parse_percentage?",
+    "answers": ["validators.parse_percentage"],
+    "grep_terms": ["parse_percentage"],
+    "semantic_query": "parse_percentage"
+  },
+  {
+    "id": 3,
+    "kind": "plain English",
+    "question": "where is the total reduced by a percentage?",
+    "answers": ["pricing.compute_cost"],
+    "grep_terms": ["discount"],
+    "semantic_query": "reduce the total price by a percentage"
+  },
+  {
+    "id": 4,
+    "kind": "plain English",
+    "question": "how does the user see the program's version?",
+    "answers": ["cost_calc.build_parser"],
+    "grep_terms": ["version"],
+    "semantic_query": "show the program version to the user"
+  }
+]

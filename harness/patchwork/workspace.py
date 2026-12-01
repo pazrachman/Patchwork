@@ -6,7 +6,7 @@ Workspace.walk_files never yields them, so every tool that goes through either o
 
 import os
 from fnmatch import fnmatch
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterator
 
 # Folders and files the model must never see or touch (exact names, at any depth).
@@ -33,6 +33,17 @@ def is_ignored_name(name: str) -> bool:
 def is_ignored(rel_parts) -> bool:
     """True when any part of a workspace-relative path is excluded."""
     return any(is_ignored_name(part) for part in rel_parts)
+
+
+def is_test_file(rel: str) -> bool:
+    """Protected test files: anything under a tests/ folder, test_*.py, *_test.py, conftest.py."""
+    path = PurePosixPath(rel)
+    name = path.name
+    return (
+        "tests" in path.parts[:-1]
+        or name == "conftest.py"
+        or (name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")))
+    )
 
 
 def is_binary(path: Path) -> bool:

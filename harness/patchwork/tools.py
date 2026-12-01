@@ -10,15 +10,15 @@ import logging
 import re
 import shutil
 import subprocess
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Callable
 
 from . import patching, sandbox, semantic
 from .edits import file_hash
 from .patching import PatchError
 from .sandbox import TestRun
-from .tracing import name_current_span, tool
-from .workspace import Workspace, WorkspaceError, is_binary
+from .tracing import tool
+from .workspace import Workspace, WorkspaceError, is_binary, is_test_file
 
 log = logging.getLogger(__name__)
 
@@ -85,7 +85,7 @@ TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "semantic_search",
             "description": (
-                "Find Python code by meaning rather than exact text, e.g. 'where is the discount applied'. "
+                "Find program code (Python, not tests) by meaning rather than exact text, e.g. 'where is the discount applied'. "
                 f"Returns the {SEMANTIC_RESULTS} most similar functions, methods, classes or module-level "
                 "blocks as 'path:start-end name (score)' lines, best first; scores are cosine similarity "
                 "(higher is closer). Then read the ranges you need with read_lines."
@@ -415,6 +415,17 @@ def _search_rg(rg: str, ws: Workspace, files: list[str], pattern: str, regex: bo
 SEARCH_CUT_NOTE = "(results cut: showing the first {shown} of {total} matches; narrow the pattern or the path)"
 
 
+def find_hits(ws: Workspace, files: list[str], pattern: str, regex: bool = False, use_rg: bool = True) -> list[Hit]:
+    """Every matching line in files: with ripgrep when it is installed, otherwise in Python."""
+    rg = _find_rg() if use_rg else None
+    if rg and files:
+        try:
+            return _search_rg(rg, ws, files, pattern, regex)
+        except SearchError as exc:
+            log.warning("ripgrep failed, using the Python search instead: %s", exc)
+    return _search_python(ws, files, pattern, regex)
+
+
 def _search(ws: Workspace, pattern: str, path: str, regex: bool, use_rg: bool = True) -> str:
     if "\n" in pattern or "\r" in pattern:
         return "Error: the pattern must be a single line"
@@ -429,16 +440,7 @@ def _search(ws: Workspace, pattern: str, path: str, regex: bool, use_rg: bool = 
         return f"Error: {exc}"
     if not start.exists():
         return f"Error: path not found: {path}"
-    files = list(ws.walk_files(start))
-    rg = _find_rg() if use_rg else None
-    hits = None
-    if rg and files:
-        try:
-            hits = _search_rg(rg, ws, files, pattern, regex)
-        except SearchError as exc:
-            log.warning("ripgrep failed, using the Python search instead: %s", exc)
-    if hits is None:
-        hits = _search_python(ws, files, pattern, regex)
+    hits = find_hits(ws, list(ws.walk_files(start)), pattern, regex, use_rg)
     if not hits:
         return f"No matches for {pattern!r} in {path}."
     lines = [f"{rel}:{n}: {_cut(text)}" for rel, n, text in hits[:MAX_SEARCH_HITS]]
@@ -475,17 +477,6 @@ def search_hit_count(output: str) -> int:
 def default_test_runner(ws: Workspace, timeout: float) -> TestRun:
     """The real runner: the Docker sandbox. Unit tests replace this so they never need Docker."""
     return sandbox.run_tests(ws, timeout)
-
-
-def is_test_file(rel: str) -> bool:
-    """Protected test files: anything under a tests/ folder, test_*.py, *_test.py, conftest.py."""
-    path = PurePosixPath(rel)
-    name = path.name
-    return (
-        "tests" in path.parts[:-1]
-        or name == "conftest.py"
-        or (name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")))
-    )
 
 
 def test_file_hashes(ws: Workspace) -> dict[str, str]:
@@ -635,7 +626,6 @@ def execute_tool(
     (default: the Docker sandbox); on_test_run receives each full TestRun for display. apply_diff
     refuses to touch protected test files.
     """
-    name_current_span(f"tool: {name}")
     try:
         if name not in _REQUIRED_ARGS:
             known = ", ".join(_REQUIRED_ARGS)
