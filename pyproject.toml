@@ -13,6 +13,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "respan-tracing>=2.25",
     "fastembed>=0.9",
+    "rich>=13",
 ]
 
 [project.optional-dependencies]

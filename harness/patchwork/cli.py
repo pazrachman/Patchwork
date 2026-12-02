@@ -9,14 +9,14 @@ from pathlib import Path
 import typer
 from dotenv import find_dotenv, load_dotenv
 
-from . import __version__, sandbox
+from . import __version__, sandbox, ui
 from .agent import AgentEvent, AgentResult, run_agent
 from .budget import BudgetGuard, Ledger, LedgerError, Total, money
 from .compare import run_comparison
 from .edits import EDIT_MODES, StaleFileError, apply_proposal, propose_edit
 from .llm import ModelError, chat
 from .lookup_eval import QuestionsError, load_questions, run_lookup_eval
-from .model_runs import RESULTS_FILE, SetupError, check_acceptance, format_table, resolve_tree, results_markdown, run_models
+from .model_runs import COLUMNS, RESULTS_FILE, row_cells, SetupError, check_acceptance, format_table, resolve_tree, results_markdown, run_models
 from .models import UNKNOWN, check_model
 from .patching import PatchError, apply_patch, patch_files
 from .sandbox import SandboxError, TestRun
@@ -79,8 +79,12 @@ def setup_logging(verbose: bool) -> None:
 
 
 @app.callback()
-def main(verbose: bool = typer.Option(False, "--verbose", "-v", help="Also print log messages to the terminal.")) -> None:
+def main(
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Also print log messages to the terminal."),
+    plain: bool = typer.Option(False, "--plain", help="Plain text output, also on a terminal (no colors panels or spinners)."),
+) -> None:
     """Patchwork - your own coding harness. Logs go to .patchwork/patchwork.log."""
+    ui.setup(plain)
     setup_logging(verbose)
     init_tracing()
 
@@ -159,19 +163,31 @@ def run(
     model = _choose_model(model, need_tools)
 
     guard = BudgetGuard(budget)
-    typer.secho(BANNER, fg=typer.colors.CYAN)
-    if edit_mode == "agent":
-        limit = f"max calls: {max_calls} | test timeout: {test_timeout:g}s"
+    hint = "Type a request, /model <id> to switch models, /budget to see your spending, or 'exit' to quit."
+    if ui.fancy:
+        limits = (
+            [("max calls", str(max_calls)), ("test timeout", f"{test_timeout:g}s")] if edit_mode == "agent"
+            else [("max attempts", str(max_attempts))]
+        )
+        ui.banner(__version__, [
+            ("model", model), ("edit mode", edit_mode), *limits, ("workspace", str(ws.root)),
+            ("edits", "automatic" if yes else "ask before applying"), ("budget", _budget_text(budget)),
+            ("log", str(LOG_FILE)),
+        ], hint)
     else:
-        limit = f"max attempts: {max_attempts}"
-    typer.echo(f"Patchwork v{__version__} | model: {model} | edit mode: {edit_mode} | {limit} | workspace: {ws.root}")
-    typer.echo(f"Edits: {'automatic' if yes else 'ask before applying'} | log: {LOG_FILE} | budget: {_budget_text(budget)}")
-    typer.echo("Type a request, /model <id> to switch models, /budget to see your spending, or 'exit' to quit.\n")
+        _plain_banner(model, edit_mode, max_calls, test_timeout, max_attempts, ws, yes, budget, hint)
+    _session(ws, model, need_tools, edit_mode, max_calls, yes, test_timeout, max_attempts, guard)
+
+
+def _session_start_log(model, edit_mode, max_calls, test_timeout, ws) -> None:
     log.info(
         "Session start: model=%s mode=%s max_calls=%d test_timeout=%gs workspace=%s",
         model, edit_mode, max_calls, test_timeout, ws.root,
     )
 
+
+def _session(ws, model, need_tools, edit_mode, max_calls, yes, test_timeout, max_attempts, guard) -> None:
+    _session_start_log(model, edit_mode, max_calls, test_timeout, ws)
     current_path = _find_current_file(ws)
     if current_path:
         typer.echo(f"Current file: {current_path}\n")
@@ -208,6 +224,17 @@ def run(
         _print_budget_warnings(guard)
 
 
+def _plain_banner(model, edit_mode, max_calls, test_timeout, max_attempts, ws, yes, budget, hint) -> None:
+    typer.secho(BANNER, fg=typer.colors.CYAN)
+    if edit_mode == "agent":
+        limit = f"max calls: {max_calls} | test timeout: {test_timeout:g}s"
+    else:
+        limit = f"max attempts: {max_attempts}"
+    typer.echo(f"Patchwork v{__version__} | model: {model} | edit mode: {edit_mode} | {limit} | workspace: {ws.root}")
+    typer.echo(f"Edits: {'automatic' if yes else 'ask before applying'} | log: {LOG_FILE} | budget: {_budget_text(budget)}")
+    typer.echo(f"{hint}\n")
+
+
 def _find_current_file(ws: Workspace) -> str | None:
     files = ws.source_files()
     return files[0] if len(files) == 1 else None
@@ -224,7 +251,10 @@ def _budget_suffix(guard: BudgetGuard) -> str:
 
 
 def _print_budget_warnings(guard: BudgetGuard) -> None:
-    if warning := guard.warning():
+    if (warning := guard.warning()) and ui.fancy:
+        ui.warning(warning)
+        ui.print()
+    elif warning:
         typer.secho(f"{warning}\n", fg=typer.colors.YELLOW)
     if guard.ledger_error:
         typer.secho(f"Usage was not saved: {guard.ledger_error}\n", fg=typer.colors.YELLOW)
@@ -233,9 +263,11 @@ def _print_budget_warnings(guard: BudgetGuard) -> None:
 
 def _create_file(ws: Workspace, model: str, request: str, guard: BudgetGuard) -> str | None:
     """First request: the model writes the whole file."""
-    typer.echo("Thinking...")
+    if not ui.fancy:
+        typer.echo("Thinking...")
     try:
-        result = guard.wrap(chat)(build_messages(request, None, None), model)
+        with ui.spinner("Thinking…"):
+            result = guard.wrap(chat)(build_messages(request, None, None), model)
         path, content = parse_reply(result.content)
         written = ws.write(path, content)
     except (ModelError, ReplyFormatError, WorkspaceError) as exc:
@@ -251,8 +283,10 @@ def _create_file(ws: Workspace, model: str, request: str, guard: BudgetGuard) ->
 
 
 def _edit_file(ws, model, request, path, mode, yes, max_attempts, guard: BudgetGuard) -> None:
-    typer.echo(f"Thinking... ({mode} mode)")
-    proposal = propose_edit(ws, model, request, path, mode, max_attempts, chat_fn=guard.wrap(chat))
+    if not ui.fancy:
+        typer.echo(f"Thinking... ({mode} mode)")
+    with ui.spinner(f"Thinking… ({mode} mode)"):
+        proposal = propose_edit(ws, model, request, path, mode, max_attempts, chat_fn=guard.wrap(chat))
     typer.echo(_format_usage(proposal.usage) + _budget_suffix(guard))
     if not proposal.ok:
         typer.secho(f"Edit failed: {proposal.error}. No files were changed.", fg=typer.colors.RED)
@@ -278,10 +312,14 @@ def _run_agent_request(
 ) -> AgentResult | None:
     """Later requests in agent mode: the model reads and patches files with tools."""
 
+    printer = EventPrinter(test_timeout)
+
     def approve(diff: str) -> bool:
-        typer.echo()
+        if not ui.fancy:
+            typer.echo()
         print_diff(diff)
         if yes:
+            printer.spinner.start("Applying the edit and running the tests…")
             return True
         try:
             accepted = typer.confirm("Apply this change?", default=True)
@@ -290,18 +328,26 @@ def _run_agent_request(
             accepted = False
         if not accepted:
             log.info("User declined an agent edit")
+        else:
+            printer.spinner.start("Applying the edit and running the tests…")
         return accepted
 
     try:
         result = run_agent(
             ws, model, request, max_calls, approve,
-            chat_fn=chat, on_event=EventPrinter(test_timeout), test_timeout=test_timeout,
+            chat_fn=chat, on_event=printer, test_timeout=test_timeout,
             budget=guard,
         )
     except KeyboardInterrupt:
+        printer.close()
         log.warning("Agent run interrupted by the user")
         typer.secho(f"\nInterrupted. Edits already applied stay applied.{_budget_suffix(guard)}\n", fg=typer.colors.YELLOW)
         return None
+    finally:
+        printer.close()
+    if ui.fancy:
+        _fancy_agent_summary(result, model, guard)
+        return result
     if result.final_text:
         typer.echo(f"\n{result.final_text.strip()}")
     typer.secho(result.verification, fg=VERIFICATION_COLORS.get(result.verification_status), bold=True)
@@ -311,6 +357,26 @@ def _run_agent_request(
     )
     typer.echo()
     return result
+
+
+def _fancy_agent_summary(result: AgentResult, model: str, guard: BudgetGuard) -> None:
+    ui.print()
+    if result.final_text:
+        ui.result_panel(result.final_text)
+    if guard.limit is None:
+        budget, warn = f"{money(guard.spent)} spent · no limit", False
+    else:
+        budget, warn = guard.status().removeprefix("budget: "), guard.share > 0.8
+    ui.status_line(
+        model, f"{result.calls}/{result.max_calls}", result.verification, result.verification_status, budget, warn
+    )
+    u = result.usage
+    ui.details(
+        f"stopped: {result.stop_reason} · tokens in {_show(u.input_tokens)} / out {_show(u.output_tokens)} "
+        f"(reasoning {_show(u.reasoning_tokens)}) · {u.elapsed:.1f}s · cost {_show(u.cost, '${:.5f}')}",
+        "dim" if result.stop_reason == "done" else "yellow",
+    )
+    ui.print()
 
 
 VERIFICATION_COLORS = {
@@ -327,10 +393,19 @@ class EventPrinter:
 
     def __init__(self, test_timeout: float = 60):
         self.test_timeout = test_timeout
+        self.spinner = ui.Spinner()
+        self.described = ""  # fancy: the arguments of the running tool, shown on its result line
+        self.shown_run: TestRun | None = None  # fancy: run_tests' result, shown after its line
         self.test_run_shown = False  # run_tests printed its full result; skip its ✓/✗ line
         self.pending_test_run: TestRun | None = None  # automatic run after an edit: print after "✓ Patch applied"
 
+    def close(self) -> None:
+        self.spinner.stop()
+
     def __call__(self, event: AgentEvent) -> None:
+        if ui.fancy:
+            self._fancy(event)
+            return
         if event.kind == "model_call":
             typer.secho(f"Thinking... (model call {event.call_number})", dim=True)
         elif event.kind == "tool_call":
@@ -358,9 +433,43 @@ class EventPrinter:
                 print_test_run(self.pending_test_run)
                 self.pending_test_run = None
 
+    def _fancy(self, event: AgentEvent) -> None:
+        self.spinner.stop()
+        if event.kind == "model_call":
+            self.spinner.start(f"Thinking… (model call {event.call_number})")
+        elif event.kind == "tool_call":
+            if event.name == "run_tests":
+                self.described = f"sandbox, timeout {self.test_timeout:g}s"
+                self.spinner.start("Running the tests in the sandbox…")
+            else:
+                self.described = _describe_args(event.name, event.args)
+        elif event.kind == "test_run" and event.test_run is not None:
+            if event.name == "apply_diff":
+                self.pending_test_run = event.test_run
+            else:
+                self.shown_run = event.test_run
+        elif event.kind == "tool_result":
+            if event.ok:
+                result = _describe_result(event.name, event.output)
+                if event.name == "run_tests" and self.shown_run is not None:
+                    result = self.shown_run.summary
+            else:
+                result = event.output.removeprefix("Error: ")
+            ui.tool_line(event.ok, event.name, self.described, result)
+            if self.shown_run is not None:  # run_tests: its line already has the summary
+                print_test_run(self.shown_run, show_summary=False)
+            if self.pending_test_run is not None:
+                print_test_run(self.pending_test_run)
+            self.shown_run = self.pending_test_run = None
 
-def print_test_run(run: TestRun) -> None:
+
+def print_test_run(run: TestRun, show_summary: bool = True) -> None:
     """The command, 'N passed, M failed', then each failing test and its message."""
+    if ui.fancy:
+        detail = "" if run.status in ("passed", "failed") else f"{run.status}: {run.reason}"
+        failures = [(f.name, _shorten(f.message, 200)) for f in run.failures]
+        ui.test_run(run.summary, run.status, detail, run.elapsed, failures, run.command, show_summary)
+        return
     if run.command:
         typer.secho(f"  $ {run.command}", dim=True)
     colors = {"passed": typer.colors.GREEN, "failed": typer.colors.RED}
@@ -521,6 +630,9 @@ def lookup_eval(
         typer.secho(f"Lookup evaluation failed: {exc}", fg=typer.colors.RED)
         raise typer.Exit(1)
 
+    if ui.fancy:
+        _fancy_lookup_report(report)
+        return
     typer.echo(
         f"Indexing: {report.index_time:.2f}s ({report.index_note}) | model warm-up: {report.warmup_time:.2f}s | "
         "neither is part of the lookup times"
@@ -549,6 +661,42 @@ def lookup_eval(
     typer.echo("-" * len(header))
     for row in report.summary():
         typer.echo(f"{row.method:<10} {f'{row.hits}/{row.total}':>6} {row.avg_ms:>16.2f}")
+
+
+def _fancy_lookup_report(report) -> None:
+    ui.details(
+        f"Indexing {report.index_time:.2f}s ({report.index_note}) · model warm-up {report.warmup_time:.2f}s · "
+        "neither is part of the lookup times"
+    )
+    for q in report.questions:
+        title = f"{q.question.id}. [{q.question.kind}] {q.question.question}"
+        rows = []
+        grep, semantic_ = q.methods
+        for rank in range(max(len(grep.found), len(semantic_.found), 1)):
+            cells = [str(rank + 1)]
+            for method in (grep, semantic_):
+                found = method.found[rank] if rank < len(method.found) else None
+                cells.append(
+                    f"{'✓ ' if found.correct else '  '}{found.name}  {found.path}:{found.start}-{found.end}"
+                    if found else ("(nothing found)" if rank == 0 else "")
+                )
+            rows.append(cells)
+        ui.print()
+        ui.table(
+            ["#", f"grep {', '.join(repr(t) for t in q.question.grep_terms)} → "
+                  f"{'hit' if grep.hit else 'miss'} ({grep.seconds * 1000:.2f} ms)",
+             f"semantic {q.question.semantic_query!r} → "
+             f"{'hit' if semantic_.hit else 'miss'} ({semantic_.seconds * 1000:.2f} ms)"],
+            rows, title=title,
+        )
+        if q.unknown_answers:
+            ui.warning(f"no such chunk: {', '.join(q.unknown_answers)}")
+    ui.print()
+    ui.table(
+        ["method", "hits", "avg lookup (ms)"],
+        [[r.method, f"{r.hits}/{r.total}", f"{r.avg_ms:.2f}"] for r in report.summary()],
+        title="Summary", right=(1, 2),
+    )
 
 
 # ---------------------------------------------------------------- compare
@@ -678,35 +826,58 @@ def compare_models(
     )
     guard = BudgetGuard(budget)
     started = False
+    printers: list[EventPrinter] = []
 
     def print_budget() -> None:
         if status := guard.status():
-            typer.echo(status)
+            if ui.fancy:
+                ui.details(f"💰 {status.removeprefix('budget: ')}", "bold yellow" if guard.share > 0.8 else "")
+            else:
+                typer.echo(status)
         _print_budget_warnings(guard)
+
+    def make_printer() -> EventPrinter:
+        printers.append(EventPrinter(test_timeout))
+        return printers[-1]
+
+    def stop_spinners() -> None:
+        for printer in printers:
+            printer.close()
 
     def on_start(model: str, folder: Path) -> None:
         nonlocal started
+        stop_spinners()
         if started:  # the previous model has just finished
             print_budget()
         started = True
-        typer.secho(f"\n=== {model} -> {folder}", bold=True)
+        if ui.fancy:
+            ui.rule(f"{model}  →  {folder}")
+        else:
+            typer.secho(f"\n=== {model} -> {folder}", bold=True)
 
     try:
         sha, runs = run_models(
             ws.root, revision, request, chosen, acceptance, out_root, sandbox.run_tests, max_calls, test_timeout,
-            chat_fn=chat, on_start=on_start, make_event_handler=lambda: EventPrinter(test_timeout),
+            chat_fn=chat, on_start=on_start, make_event_handler=make_printer,
             budget=guard,
         )
     except SetupError as exc:
         typer.secho(f"Can't start: {exc}", fg=typer.colors.RED)
         raise typer.Exit(1)
     except KeyboardInterrupt:
+        stop_spinners()
         log.warning("Model comparison interrupted by the user")
         typer.secho(f"\nInterrupted. Versions made so far stay in {out_root}.{_budget_suffix(guard)}", fg=typer.colors.YELLOW)
         raise typer.Exit(1)
 
+    finally:
+        stop_spinners()
     print_budget()
-    typer.echo(f"\n{format_table(runs)}")
+    if ui.fancy:
+        ui.print()
+        ui.comparison(list(COLUMNS), [row_cells(r) for r in runs], "Model comparison")
+    else:
+        typer.echo(f"\n{format_table(runs)}")
     for run in runs:
         for reason in run.reasons:
             typer.secho(f"{run.model}: {_shorten(reason, 300)}", fg=typer.colors.YELLOW)
@@ -720,6 +891,9 @@ def compare_models(
 
 
 def print_diff(diff: str) -> None:
+    if ui.fancy:
+        ui.diff_panel(diff, _describe_args("apply_diff", {"diff": diff}))
+        return
     for line in diff.splitlines():
         if line.startswith(("+++", "---")):
             typer.secho(line, bold=True)
