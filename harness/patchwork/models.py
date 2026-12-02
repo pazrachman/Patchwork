@@ -47,7 +47,7 @@ def fetch_models() -> list[dict]:
     return [m for m in models if isinstance(m, dict) and isinstance(m.get("id"), str)]
 
 
-def _find(models: list[dict], model_id: str) -> dict | None:
+def find_model(models: list[dict], model_id: str) -> dict | None:
     for suffix in ROUTING_SUFFIXES:
         model_id = model_id.removesuffix(suffix)
     for key in ("id", "canonical_slug"):  # OpenRouter accepts the dated name too
@@ -67,7 +67,7 @@ def check_model(model_id: str, need_tools: bool = True, fetch: Callable[[], list
     except ModelListError as exc:
         log.warning("Model check for %s skipped: %s", model_id, exc)
         return ModelCheck(model_id, UNKNOWN, f"Could not check {model_id}: {exc}.")
-    found = _find(models, model_id)
+    found = find_model(models, model_id)
     if found is None:
         close = difflib.get_close_matches(model_id, [m["id"] for m in models], n=3, cutoff=0.6)
         hint = f" Similar IDs: {', '.join(close)}." if close else ""

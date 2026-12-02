@@ -2,7 +2,7 @@
 
 import pytest
 
-from patchwork import models, tools, tracing
+from patchwork import budget, models, tools, tracing
 from patchwork.sandbox import TestRun
 
 
@@ -27,6 +27,14 @@ def fake_model_list(monkeypatch):
         {"id": "fake/no-tools", "supported_parameters": ["seed"]},
     ]
     monkeypatch.setattr(models, "fetch_models", lambda: listed)
+
+
+@pytest.fixture(autouse=True)
+def private_ledger(monkeypatch, tmp_path_factory):
+    """Unit tests never touch the real ~/.patchwork/usage.json."""
+    path = tmp_path_factory.mktemp("ledger") / "state" / "usage.json"
+    monkeypatch.setattr(budget, "ledger_path", lambda: path)
+    return path
 
 
 @pytest.fixture(autouse=True)

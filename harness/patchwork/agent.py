@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
+from .budget import BudgetError, BudgetGuard
 from .edits import Usage
 from .llm import ModelError, chat
 from .sandbox import TestRun
@@ -80,7 +81,7 @@ class AgentResult:
     final_text: str
     calls: int  # model calls made
     max_calls: int
-    stop_reason: str  # "done", "call limit reached" or "model error: ..."
+    stop_reason: str  # "done", "call limit reached", "budget limit reached (...)" or "model error: ..."
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
     edits: int = 0  # successful apply_diff calls
@@ -136,6 +137,7 @@ def run_agent(
     on_event: EventHandler | None = None,
     test_timeout: float = DEFAULT_TEST_TIMEOUT,
     test_runner: TestRunner | None = None,
+    budget: BudgetGuard | None = None,
 ) -> AgentResult:
     """Run the model with tools until it answers without tool calls or max_calls model calls are made."""
     if max_calls < 1:
@@ -156,6 +158,13 @@ def run_agent(
     log.info("Agent run start: model=%s max_calls=%d workspace=%s request=%r", model, max_calls, ws.root, request)
 
     while result.calls < max_calls:
+        if budget is not None:
+            try:
+                budget.check(messages, model)
+            except BudgetError as exc:  # the call is not made, so it is not counted or shown
+                log.warning("Agent stopped before model call %d: %s", result.calls + 1, exc)
+                result.stop_reason = str(exc)
+                break
         result.calls += 1
         emit(AgentEvent("model_call", result.calls))
         log.info("Agent model call %d/%d (model=%s, messages=%d)", result.calls, max_calls, model, len(messages))
@@ -166,6 +175,8 @@ def run_agent(
             result.stop_reason = f"model error: {exc}"
             break
         result.usage.add(reply)
+        if budget is not None:
+            budget.record(messages, model, reply)
 
         message = reply.message or {"role": "assistant", "content": reply.content}
         if reply.tool_calls and "tool_calls" not in message:

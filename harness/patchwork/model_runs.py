@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from .agent import AgentResult, EventHandler, run_agent
+from .budget import BudgetGuard
 from .llm import chat
 from .sandbox import TestRun
 from .workspace import Workspace, is_ignored_name
@@ -146,6 +147,7 @@ def run_models(
     chat_fn=chat,
     on_start: Callable[[str, Path], None] | None = None,
     make_event_handler: Callable[[], EventHandler] | None = None,
+    budget: BudgetGuard | None = None,
 ) -> tuple[str, list[ModelRun]]:
     """Run every model, then test every saved version. Returns (commit sha, one ModelRun per model)."""
     if len(set(models)) != len(models):
@@ -159,7 +161,7 @@ def run_models(
     for run in runs:
         if on_start:
             on_start(run.model, run.folder)
-        _run_one(run, top, tree, request, max_calls, test_timeout, chat_fn, test_runner, make_event_handler)
+        _run_one(run, top, tree, request, max_calls, test_timeout, chat_fn, test_runner, make_event_handler, budget)
 
     # Only now, with every model finished, do the acceptance tests enter any copy.
     for run in runs:
@@ -172,7 +174,7 @@ def run_models(
     return sha, runs
 
 
-def _run_one(run, top, tree, request, max_calls, test_timeout, chat_fn, test_runner, make_event_handler) -> None:
+def _run_one(run, top, tree, request, max_calls, test_timeout, chat_fn, test_runner, make_event_handler, budget) -> None:
     start = time.perf_counter()
     try:
         _keep_previous(run.folder)
@@ -180,7 +182,7 @@ def _run_one(run, top, tree, request, max_calls, test_timeout, chat_fn, test_run
         run.agent = run_agent(
             Workspace(run.folder), run.model, request, max_calls, lambda diff: True, chat_fn=chat_fn,
             on_event=make_event_handler() if make_event_handler else None,
-            test_timeout=test_timeout, test_runner=test_runner,
+            test_timeout=test_timeout, test_runner=test_runner, budget=budget,
         )
         if run.agent.stop_reason != "done":
             run.reasons.append(f"run: {run.agent.stop_reason}")

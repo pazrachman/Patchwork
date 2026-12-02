@@ -1,6 +1,7 @@
 """Patchwork command-line interface."""
 
 import logging
+import math
 import sys
 import time
 from pathlib import Path
@@ -10,6 +11,7 @@ from dotenv import find_dotenv, load_dotenv
 
 from . import __version__, sandbox
 from .agent import AgentEvent, AgentResult, run_agent
+from .budget import BudgetGuard, Ledger, LedgerError, Total, money
 from .compare import run_comparison
 from .edits import EDIT_MODES, StaleFileError, apply_proposal, propose_edit
 from .llm import ModelError, chat
@@ -46,6 +48,18 @@ WorkspaceOpt = typer.Option(Path("demo"), "--workspace", "-w", help="Folder the 
 RUN_MODES = ("agent",) + EDIT_MODES
 
 ModelOpt = typer.Option(None, "--model", "-m", envvar="PATCHWORK_MODEL", help="OpenRouter model ID.")
+
+
+def _valid_budget(value: float | None) -> float | None:
+    if value is not None and (not math.isfinite(value) or value < 0):
+        raise typer.BadParameter("must be zero or a positive number")
+    return value
+
+
+BudgetOpt = typer.Option(
+    None, "--budget", metavar="USD", callback=_valid_budget,
+    help="Stop before a model call that could take this command's spending over USD. Default: no limit.",
+)
 
 
 def setup_logging(verbose: bool) -> None:
@@ -134,6 +148,7 @@ def run(
     max_attempts: int = typer.Option(2, "--max-attempts", help="diff/whole: model calls allowed per edit, including retries."),
     max_calls: int = typer.Option(8, "--max-calls", min=1, help="agent: model calls allowed per request."),
     test_timeout: float = typer.Option(60, "--test-timeout", min=1, help="agent: seconds a sandboxed test run may take."),
+    budget: float = BudgetOpt,
 ) -> None:
     """Start an interactive session: type a request, Patchwork writes or edits the code."""
     if edit_mode not in RUN_MODES:
@@ -143,14 +158,15 @@ def run(
     need_tools = edit_mode == "agent"  # diff and whole mode send plain messages
     model = _choose_model(model, need_tools)
 
+    guard = BudgetGuard(budget)
     typer.secho(BANNER, fg=typer.colors.CYAN)
     if edit_mode == "agent":
         limit = f"max calls: {max_calls} | test timeout: {test_timeout:g}s"
     else:
         limit = f"max attempts: {max_attempts}"
     typer.echo(f"Patchwork v{__version__} | model: {model} | edit mode: {edit_mode} | {limit} | workspace: {ws.root}")
-    typer.echo(f"Edits: {'automatic' if yes else 'ask before applying'} | log: {LOG_FILE}")
-    typer.echo("Type a request, /model <id> to switch models, or 'exit' to quit.\n")
+    typer.echo(f"Edits: {'automatic' if yes else 'ask before applying'} | log: {LOG_FILE} | budget: {_budget_text(budget)}")
+    typer.echo("Type a request, /model <id> to switch models, /budget to see your spending, or 'exit' to quit.\n")
     log.info(
         "Session start: model=%s mode=%s max_calls=%d test_timeout=%gs workspace=%s",
         model, edit_mode, max_calls, test_timeout, ws.root,
@@ -174,16 +190,22 @@ def run(
         if command == "/model":
             model = _switch_model(model, rest[0].strip() if rest else "", need_tools)
             continue
+        if command == "/budget":
+            if status := guard.status():
+                typer.echo(f"This session: {status}")
+            _print_spending()
+            continue
         log.info("Request: %s", request)
         if edit_mode == "agent":
             if not ws.source_files():
-                current_path = _create_file(ws, model, request)
+                current_path = _create_file(ws, model, request, guard)
             else:
-                _run_agent_request(ws, model, request, max_calls, yes, test_timeout)
+                _run_agent_request(ws, model, request, max_calls, yes, test_timeout, guard)
         elif current_path is None:
-            current_path = _create_file(ws, model, request)
+            current_path = _create_file(ws, model, request, guard)
         else:
-            _edit_file(ws, model, request, current_path, edit_mode, yes, max_attempts)
+            _edit_file(ws, model, request, current_path, edit_mode, yes, max_attempts, guard)
+        _print_budget_warnings(guard)
 
 
 def _find_current_file(ws: Workspace) -> str | None:
@@ -191,29 +213,47 @@ def _find_current_file(ws: Workspace) -> str | None:
     return files[0] if len(files) == 1 else None
 
 
-def _create_file(ws: Workspace, model: str, request: str) -> str | None:
+def _budget_text(limit: float | None) -> str:
+    return "no limit" if limit is None else money(limit)
+
+
+def _budget_suffix(guard: BudgetGuard) -> str:
+    """The end of a summary line; empty without a limit."""
+    status = guard.status()
+    return f" | {status}" if status else ""
+
+
+def _print_budget_warnings(guard: BudgetGuard) -> None:
+    if warning := guard.warning():
+        typer.secho(f"{warning}\n", fg=typer.colors.YELLOW)
+    if guard.ledger_error:
+        typer.secho(f"Usage was not saved: {guard.ledger_error}\n", fg=typer.colors.YELLOW)
+        guard.ledger_error = None
+
+
+def _create_file(ws: Workspace, model: str, request: str, guard: BudgetGuard) -> str | None:
     """First request: the model writes the whole file."""
     typer.echo("Thinking...")
     try:
-        result = chat(build_messages(request, None, None), model)
+        result = guard.wrap(chat)(build_messages(request, None, None), model)
         path, content = parse_reply(result.content)
         written = ws.write(path, content)
     except (ModelError, ReplyFormatError, WorkspaceError) as exc:
         log.exception("Create request failed")
-        typer.secho(f"Failed: {exc}. No files were changed.", fg=typer.colors.RED)
+        typer.secho(f"Failed: {exc}. No files were changed.{_budget_suffix(guard)}", fg=typer.colors.RED)
         return None
     typer.secho(f"Created {ws.relative(written)} ({len(content.splitlines())} lines)", fg=typer.colors.GREEN)
     typer.echo(
         f"  model calls: 1 | input tokens: {_show(result.prompt_tokens)} | output tokens: "
-        f"{_show(result.completion_tokens)} (reasoning: {_show(result.reasoning_tokens)}) | time: {result.elapsed:.1f}s | cost: {_show(result.cost, '${:.5f}')}\n"
+        f"{_show(result.completion_tokens)} (reasoning: {_show(result.reasoning_tokens)}) | time: {result.elapsed:.1f}s | cost: {_show(result.cost, '${:.5f}')}{_budget_suffix(guard)}\n"
     )
     return path
 
 
-def _edit_file(ws, model, request, path, mode, yes, max_attempts) -> None:
+def _edit_file(ws, model, request, path, mode, yes, max_attempts, guard: BudgetGuard) -> None:
     typer.echo(f"Thinking... ({mode} mode)")
-    proposal = propose_edit(ws, model, request, path, mode, max_attempts)
-    typer.echo(_format_usage(proposal.usage))
+    proposal = propose_edit(ws, model, request, path, mode, max_attempts, chat_fn=guard.wrap(chat))
+    typer.echo(_format_usage(proposal.usage) + _budget_suffix(guard))
     if not proposal.ok:
         typer.secho(f"Edit failed: {proposal.error}. No files were changed.", fg=typer.colors.RED)
         return
@@ -234,7 +274,7 @@ def _edit_file(ws, model, request, path, mode, yes, max_attempts) -> None:
 
 
 def _run_agent_request(
-    ws: Workspace, model: str, request: str, max_calls: int, yes: bool, test_timeout: float = 60
+    ws: Workspace, model: str, request: str, max_calls: int, yes: bool, test_timeout: float, guard: BudgetGuard
 ) -> AgentResult | None:
     """Later requests in agent mode: the model reads and patches files with tools."""
 
@@ -256,16 +296,17 @@ def _run_agent_request(
         result = run_agent(
             ws, model, request, max_calls, approve,
             chat_fn=chat, on_event=EventPrinter(test_timeout), test_timeout=test_timeout,
+            budget=guard,
         )
     except KeyboardInterrupt:
         log.warning("Agent run interrupted by the user")
-        typer.secho("\nInterrupted. Edits already applied stay applied.\n", fg=typer.colors.YELLOW)
+        typer.secho(f"\nInterrupted. Edits already applied stay applied.{_budget_suffix(guard)}\n", fg=typer.colors.YELLOW)
         return None
     if result.final_text:
         typer.echo(f"\n{result.final_text.strip()}")
     typer.secho(result.verification, fg=VERIFICATION_COLORS.get(result.verification_status), bold=True)
     typer.secho(
-        _format_agent_summary(result),
+        _format_agent_summary(result) + _budget_suffix(guard),
         fg=typer.colors.GREEN if result.stop_reason == "done" else typer.colors.YELLOW,
     )
     typer.echo()
@@ -531,7 +572,10 @@ def compare(
     typer.echo(f"Model: {model} | file: {file} | copies in {out_root}/whole and {out_root}/diff")
     typer.echo(f"Test: {test or 'none'}{f'  (expect {expect!r})' if expect else ''}\n")
 
-    rows = run_comparison(ws, model, request, file, out_root, test, expect, max_attempts)
+    guard = BudgetGuard()  # no limit: it only fills the usage ledger
+    rows = run_comparison(
+        ws, model, request, file, out_root, test, expect, max_attempts, chat_fn=guard.wrap(chat)
+    )
 
     header = (
         f"{'mode':<6} {'edit':<8} {'applied with':<14} {'test':<8} {'calls':>5} "
@@ -554,6 +598,44 @@ def compare(
             typer.secho(f"{row.mode}: test {row.test.status} - {row.test.detail}", fg=typer.colors.YELLOW)
 
 
+# ---------------------------------------------------------------- budget
+
+
+def _format_total(total: Total) -> str:
+    text = f"{money(total.cost)} ({total.calls} call{'s' if total.calls != 1 else ''})"
+    if total.estimated:
+        text += f", of which {money(total.estimated)} estimated"
+    if total.unknown:
+        text += f", {total.unknown} with unknown cost"
+    return text
+
+
+def _print_spending() -> bool:
+    ledger = Ledger()
+    try:
+        report = ledger.report()
+    except LedgerError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        return False
+    typer.echo(f"Today:       {_format_total(report.today)}")
+    typer.echo(f"Last 7 days: {_format_total(report.week)}")
+    typer.echo("Per model (all time):")
+    width = max((len(m) for m in report.per_model), default=0)
+    for model, total in report.per_model.items():
+        typer.echo(f"  {model:<{width}}  {_format_total(total)}")
+    if not report.per_model:
+        typer.echo("  no model calls recorded yet")
+    typer.echo()
+    return True
+
+
+@app.command("budget")
+def budget_cmd() -> None:
+    """Show what model calls cost: today, the last 7 days and per model (from ~/.patchwork/usage.json)."""
+    if not _print_spending():
+        raise typer.Exit(1)
+
+
 # ---------------------------------------------------------------- compare-models
 
 
@@ -566,6 +648,7 @@ def compare_models(
     workspace: Path = WorkspaceOpt,
     max_calls: int = typer.Option(12, "--max-calls", min=1, help="Model calls allowed per model."),
     test_timeout: float = typer.Option(60, "--test-timeout", min=1, help="Seconds a sandboxed test run may take."),
+    budget: float = BudgetOpt,
 ) -> None:
     """Give two models the same request on clean copies of a revision, then test both results."""
     ws = _open_workspace(workspace)
@@ -589,24 +672,40 @@ def compare_models(
         chosen.append(model)
 
     out_root = STATE_DIR / "model-runs"
-    typer.echo(f"Revision: {revision} | max calls: {max_calls} | test timeout: {test_timeout:g}s | edits: automatic")
+    typer.echo(
+        f"Revision: {revision} | max calls: {max_calls} | test timeout: {test_timeout:g}s | edits: automatic | "
+        f"budget: {_budget_text(budget)}{'' if budget is None else ' for both models together'}"
+    )
+    guard = BudgetGuard(budget)
+    started = False
+
+    def print_budget() -> None:
+        if status := guard.status():
+            typer.echo(status)
+        _print_budget_warnings(guard)
 
     def on_start(model: str, folder: Path) -> None:
+        nonlocal started
+        if started:  # the previous model has just finished
+            print_budget()
+        started = True
         typer.secho(f"\n=== {model} -> {folder}", bold=True)
 
     try:
         sha, runs = run_models(
             ws.root, revision, request, chosen, acceptance, out_root, sandbox.run_tests, max_calls, test_timeout,
             chat_fn=chat, on_start=on_start, make_event_handler=lambda: EventPrinter(test_timeout),
+            budget=guard,
         )
     except SetupError as exc:
         typer.secho(f"Can't start: {exc}", fg=typer.colors.RED)
         raise typer.Exit(1)
     except KeyboardInterrupt:
         log.warning("Model comparison interrupted by the user")
-        typer.secho(f"\nInterrupted. Versions made so far stay in {out_root}.", fg=typer.colors.YELLOW)
+        typer.secho(f"\nInterrupted. Versions made so far stay in {out_root}.{_budget_suffix(guard)}", fg=typer.colors.YELLOW)
         raise typer.Exit(1)
 
+    print_budget()
     typer.echo(f"\n{format_table(runs)}")
     for run in runs:
         for reason in run.reasons:
